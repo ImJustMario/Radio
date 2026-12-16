@@ -1,0 +1,6 @@
+# Where this server reaches the radio backend.
+backend-url: "http://127.0.0.1:8790"
+# token from the backend's backend.properties.
+token: ""
+# Address players' games download the pack from. Leave empty to use backend-url.
+public-url: ""

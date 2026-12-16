@@ -1,0 +1,10 @@
+# Build the jar first: ../gradlew :backend:build   then: docker compose up -d --build
+services:
+  radio-backend:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8790:8790"
+    volumes:
+      # backend.properties (with the token), playlist.txt and songs/
+      - ./data:/data

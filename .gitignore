@@ -1,0 +1,37 @@
+# Gradle
+.gradle/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local test server & runtime data
+run/
+backend/data/
+backend.properties
+listeners.properties
+playlist.txt
+songs/
+radio.zip
+radio.zip.tmp
+
+# Environment & secrets
+.env
+.env.*
+
+# IDEs & editors
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.factorypath
+out/
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
+*.hprof
+hs_err_pid*

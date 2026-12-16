@@ -1,0 +1,17 @@
+name: Radio
+version: 1.0.0
+main: dev.radio.RadioPlugin
+description: Server-wide radio stations played from a resource pack.
+
+commands:
+  radio:
+    description: Listen to and control the radio.
+    usage: /radio [list|station [name]|update|play [n]|pause|stop|next|prev|shuffle|loop|download <url|text>|search <text>|remove <n>]
+
+permissions:
+  radio.use:
+    description: Toggle listening, pick a station and see its playlist.
+    default: true
+  radio.admin:
+    description: Control playback, create stations and download or remove songs.
+    default: op
