@@ -46,7 +46,7 @@ final class Station {
         // Same timeline: keep ours, so a message arriving around a chunk boundary cannot skip a chunk.
         if (!moved) return;
         songStart = start;
-        nextChunk = (int) Math.max(0, Math.ceilDiv(position, chunkNanos));
+        nextChunk = position <= 0 ? 0 : (int) ((position - 1) / chunkNanos + 1);
     }
 
     /** The chunk to play at {@code now}, or -1. Each plays once; ones missed during a freeze are skipped. */

@@ -1,7 +1,9 @@
-# Build the jar first: ../gradlew :backend:build   then: docker compose up -d --build
+# From backend/: docker compose up -d --build
 services:
   radio-backend:
-    build: .
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
     restart: unless-stopped
     ports:
       - "8790:8790"

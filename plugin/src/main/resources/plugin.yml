@@ -6,7 +6,7 @@ description: Server-wide radio stations played from a resource pack.
 commands:
   radio:
     description: Listen to and control the radio.
-    usage: /radio [list|station [name]|update|play [n]|pause|stop|next|prev|shuffle|loop|download <url|text>|search <text>|remove <n>]
+    usage: /radio [list|now|info|station [name]|update|play [n]|pause|stop|next|prev|shuffle|loop|download <url|text>|search <text>|remove <n>]
 
 permissions:
   radio.use:

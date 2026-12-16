@@ -1,19 +1,23 @@
 # Radio
 
+[![CI](https://github.com/ImJustMario/Radio/actions/workflows/ci.yml/badge.svg)](https://github.com/ImJustMario/Radio/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Plugin: Java 17+](https://img.shields.io/badge/Plugin-Java%2017%2B-orange.svg)](#requirements)
+[![Backend: Java 25](https://img.shields.io/badge/Backend-Java%2025-orange.svg)](#requirements)
+
 Server-wide Minecraft radio stations played via a dynamically built resource pack, with multi-server sync.
 
 Songs are downloaded with `yt-dlp`, split into short stereo `.ogg` chunks with `ffmpeg`, validated against Minecraft 1.8's `CodecJOrbis` decoder so bad audio can't freeze clients, and packed into a single `radio.zip` resource pack. Playing chunks back-to-back lets players tune in mid-song, pause, skip, and switch stations even on Minecraft 1.8.8.
 
 ## Project Structure
 
-- `backend/` — Standalone Java HTTP server (`radio-backend.jar`) that manages songs, builds and serves `radio.zip`, tracks station playback state, and syncs listeners across servers. Includes `Dockerfile` and `docker-compose.yml`.
-- `plugin/` — Spigot 1.8.8 plugin (`Radio.jar`) that connects to the backend, sends the resource pack to listeners, plays synced audio chunks, and provides the `/radio` command.
+- `backend/` — Standalone Java HTTP server (`radio-backend.jar`) that manages songs, builds and serves `radio.zip`, tracks station playback state, and syncs listeners across servers. Includes a multi-stage `Dockerfile` and `docker-compose.yml`.
+- `plugin/` — Spigot 1.8.8 plugin (`Radio.jar`, Java 17+) that connects to the backend, sends the resource pack to listeners, plays synced audio chunks, and provides the `/radio` command.
 
 ## Requirements
 
-- **Java 25** (to build and run the backend; the plugin also targets Java 25 in `plugin/build.gradle.kts`)
-- **Spigot / Paper 1.8.8** (newer clients connecting via ViaVersion are supported via `pack.mcmeta` format ranges)
-- **yt-dlp** and **ffmpeg** on the backend host (bundled automatically if using Docker)
+- **Plugin**: Spigot / Paper 1.8.8 running on **Java 17+** (newer clients connecting via ViaVersion are supported via `pack.mcmeta` format ranges)
+- **Backend**: **Java 25** with `yt-dlp` and `ffmpeg` installed — or just **Docker** (everything is bundled in the container)
 
 ## Building
 
@@ -26,6 +30,17 @@ Artifacts:
 - Plugin: `plugin/build/libs/Radio.jar`
 
 ## Running the Backend
+
+### Docker Compose (Recommended)
+
+The Dockerfile uses a multi-stage build, so no local Java installation is required:
+
+```bash
+cd backend
+docker compose up -d --build
+```
+
+Persistent data (`backend.properties`, `listeners.properties`, `playlist.txt`, `songs/`) is stored in `backend/data/`.
 
 ### Standalone
 
@@ -45,18 +60,6 @@ token=<generated-hex-token>
 ```
 
 You can also place a `playlist.txt` (one URL or search query per line) in the backend working directory to auto-download songs into the `main` station on startup.
-
-### Docker Compose
-
-Build the backend jar first, then start the container from `backend/`:
-
-```bash
-./gradlew :backend:build
-cd backend
-docker compose up -d --build
-```
-
-Persistent data (`backend.properties`, `listeners.properties`, `playlist.txt`, `songs/`) is stored in `backend/data/`.
 
 ## Installing the Plugin
 
@@ -80,6 +83,8 @@ public-url: ""
 | --- | --- | --- |
 | `/radio` | Toggle listening on/off | `radio.use` (default: `true`) |
 | `/radio list` | Show the current station's playlist | `radio.use` |
+| `/radio now` | Show the currently playing track and station state | `radio.use` |
+| `/radio info` | Show backend status, listeners, library count, and pack size | `radio.use` |
 | `/radio station [name]` | List stations or tune in to a station | `radio.use` |
 | `/radio update` | Reload the latest resource pack | `radio.use` |
 | `/radio play [n]` | Resume or play song `#n` | `radio.admin` (default: `op`) |
@@ -90,7 +95,7 @@ public-url: ""
 | `/radio download <url\|text>` | Download a track to the current station | `radio.admin` |
 | `/radio remove <n>` | Remove song `#n` from the station | `radio.admin` |
 
-> **Note:** Minecraft 1.8 clients reject server resource packs larger than 50 MB. At default `quality=1`, ~35–40 songs fit comfortably under that limit.
+> **Note:** Minecraft 1.8 clients reject server resource packs larger than 50 MB. At default `quality=1`, ~35–40 songs fit comfortably under that limit. Admins receive an in-game warning on `/radio download` when approaching or exceeding 50 MB, and `/radio info` always displays the current pack size.
 
 ## License
 

@@ -1,7 +1,5 @@
 package dev.radio;
 
-import java.io.File;
-import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -13,8 +11,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import net.md_5.bungee.api.chat.ClickEvent;
 import net.md_5.bungee.api.chat.ComponentBuilder;
@@ -23,7 +25,6 @@ import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.ChatColor;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -40,26 +41,39 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
 
     private static final String MAIN = "main";
     private static final String STATION_PATTERN = "[a-z0-9_-]{1,16}";
-    private static final List<String> PLAYER_COMMANDS = List.of("list", "station", "update");
+    private static final List<String> PLAYER_COMMANDS = List.of("list", "now", "info", "station", "update");
     private static final List<String> ADMIN_COMMANDS = List.of(
             "play", "pause", "stop", "next", "prev", "shuffle", "loop", "download", "search", "remove");
     /** 1.8 hears a sound up to 16 * volume blocks away, so a big volume keeps it from fading as the player walks. */
     private static final float VOLUME = 1000f;
+    /** 1.8 clients reject server resource packs over 50 MB. */
+    private static final long MAX_PACK_BYTES = 50L * 1024 * 1024;
+    private static final long WARN_PACK_BYTES = 45L * 1024 * 1024;
 
     private final Map<String, Station> stations = new LinkedHashMap<>();
     /** Station each online player has the radio on for; the backend keeps it across servers and joins. */
     private final Map<UUID, String> listening = new HashMap<>();
     /** Pack hash each player was last sent this session. */
     private final Map<UUID, String> sentPack = new HashMap<>();
-    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final ExecutorService httpExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "radio-http");
+        t.setDaemon(true);
+        return t;
+    });
+    private final HttpClient client = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .executor(httpExecutor)
+            .build();
 
     private String backendUrl;
     private String publicUrl;
     private String token;
     private String packHash = "";
+    private long packBytes;
     private long chunkNanos = Duration.ofSeconds(5).toNanos();
     private long stateVersion;
     private boolean backendDown;
+    private volatile CompletableFuture<HttpResponse<String>> watchRequest;
 
     @Override
     public void onEnable() {
@@ -71,7 +85,6 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
         if (token.isEmpty()) getLogger().warning("No token in config.yml: copy it from the backend's backend.properties.");
 
         stations.put(MAIN, new Station(MAIN));
-        migrateListeners();
 
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getScheduler().runTaskTimer(this, this::tick, 1, 1);
@@ -80,20 +93,13 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
         getServer().getOnlinePlayers().forEach(p -> restore(p, false));
     }
 
-    /** Hands listeners.yml from before the backend kept listeners over to it, once. */
-    private void migrateListeners() {
-        File old = new File(getDataFolder(), "listeners.yml");
-        if (!old.isFile()) return;
-        YamlConfiguration saved = YamlConfiguration.loadConfiguration(old);
-        try {
-            for (String key : saved.getKeys(false)) {
-                client.send(request("/listener").POST(HttpRequest.BodyPublishers.ofString(key + " " + saved.getString(key))).build(),
-                        HttpResponse.BodyHandlers.discarding());
-            }
-            if (!old.renameTo(new File(getDataFolder(), "listeners.yml.migrated"))) getLogger().warning("Could not rename listeners.yml");
-        } catch (IOException | InterruptedException e) {
-            getLogger().warning("Kept listeners.yml, will hand it to the backend next start: " + e.getMessage());
-        }
+    @Override
+    public void onDisable() {
+        CompletableFuture<HttpResponse<String>> pending = watchRequest;
+        if (pending != null) pending.cancel(true);
+        httpExecutor.shutdownNow();
+        listening.clear();
+        sentPack.clear();
     }
 
     // ---- backend ----
@@ -136,7 +142,8 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
 
     private void apply(String body) {
         List<String> lines = body.lines().toList();
-        String[] header = lines.getFirst().split("\t");
+        if (lines.isEmpty()) return;
+        String[] header = lines.get(0).split("\t");
         Map<String, List<Song>> byStation = new LinkedHashMap<>();
         byStation.put(MAIN, new ArrayList<>());
         for (String line : lines.subList(1, lines.size())) {
@@ -154,6 +161,13 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
             s.songs.addAll(songs);
         });
         chunkNanos = Duration.ofSeconds(Long.parseLong(header[1])).toNanos();
+        if (header.length >= 3) {
+            try {
+                packBytes = Long.parseLong(header[2]);
+            } catch (NumberFormatException ignored) {
+                packBytes = 0;
+            }
+        }
 
         if (!header[0].equals(packHash)) {
             packHash = header[0];
@@ -169,12 +183,16 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
     private void watch() {
         if (!isEnabled()) return;
         HttpRequest req = request("/state?since=" + stateVersion).timeout(Duration.ofSeconds(40)).build();
-        client.sendAsync(req, HttpResponse.BodyHandlers.ofString()).whenComplete((response, error) -> {
+        CompletableFuture<HttpResponse<String>> future = client.sendAsync(req, HttpResponse.BodyHandlers.ofString());
+        watchRequest = future;
+        future.whenComplete((response, error) -> {
             // Taken here, not on the main thread, so a busy tick does not shift the timeline.
             long received = System.nanoTime();
             if (!isEnabled()) return;
             if (error == null && response.statusCode() == 200) {
                 getServer().getScheduler().runTask(this, () -> {
+                    if (backendDown) getLogger().info("Backend is back.");
+                    backendDown = false;
                     applyState(response.body(), received);
                     watch();
                 });
@@ -186,7 +204,8 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
 
     private void applyState(String body, long received) {
         List<String> lines = body.lines().toList();
-        String[] header = lines.getFirst().split("\t");
+        if (lines.isEmpty()) return;
+        String[] header = lines.get(0).split("\t");
         stateVersion = Long.parseLong(header[0]);
         chunkNanos = Duration.ofSeconds(Long.parseLong(header[2])).toNanos();
         // Songs added or removed, maybe from another server.
@@ -313,6 +332,8 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
             switch (sub) {
                 case "" -> toggle(sender);
                 case "list" -> list(sender);
+                case "now" -> now(sender);
+                case "info" -> info(sender);
                 case "station" -> station(sender, rest.toLowerCase());
                 case "update" -> {
                     if (sender instanceof Player p && listening.containsKey(p.getUniqueId())) refresh(() -> sendPack(p));
@@ -413,6 +434,44 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    private void now(CommandSender sender) {
+        Station s = stationOf(sender);
+        Song song = s.song();
+        if (song == null) {
+            sender.sendMessage(ChatColor.GRAY + "Station " + s.name + ": nothing playing.");
+            return;
+        }
+        String status = s.playing ? "playing" : "paused";
+        String modes = (s.shuffle ? ", shuffle" : "") + (s.loop ? ", repeat" : "");
+        sender.sendMessage(ChatColor.GOLD + "♪ " + song.title());
+        sender.sendMessage(ChatColor.GRAY + "Station " + ChatColor.WHITE + s.name + ChatColor.GRAY
+                + " (" + (s.index() + 1) + "/" + s.songs.size() + ") - " + status + modes);
+    }
+
+    private void info(CommandSender sender) {
+        Station s = stationOf(sender);
+        Song song = s.song();
+        int totalSongs = stations.values().stream().mapToInt(st -> st.songs.size()).sum();
+        String tuned = sender instanceof Player p
+                ? listening.getOrDefault(p.getUniqueId(), "off (viewing " + MAIN + ")")
+                : s.name;
+        ChatColor packColor = packBytes > MAX_PACK_BYTES ? ChatColor.RED
+                : packBytes >= WARN_PACK_BYTES ? ChatColor.YELLOW : ChatColor.GREEN;
+        String packLimitNote = packBytes > MAX_PACK_BYTES ? " (over 1.8 limit!)" : "";
+        String shortHash = packHash.isEmpty() ? "none" : packHash.substring(0, Math.min(8, packHash.length()));
+
+        sender.sendMessage(ChatColor.GOLD + "Radio Info:");
+        sender.sendMessage(ChatColor.GRAY + "  Backend: " + (backendDown ? ChatColor.RED + "unreachable" : ChatColor.GREEN + "connected"));
+        sender.sendMessage(ChatColor.GRAY + "  Station: " + ChatColor.WHITE + tuned
+                + ChatColor.GRAY + " (" + listenersOf(s.name).size() + " listening, " + onlineListeners().size() + " total)");
+        sender.sendMessage(ChatColor.GRAY + "  Now playing: " + (song == null ? ChatColor.WHITE + "none"
+                : ChatColor.WHITE + song.title() + ChatColor.GRAY + (s.playing ? "" : " (paused)")));
+        sender.sendMessage(ChatColor.GRAY + "  Library: " + ChatColor.WHITE + totalSongs + " songs"
+                + ChatColor.GRAY + " across " + ChatColor.WHITE + stations.size() + " stations");
+        sender.sendMessage(ChatColor.GRAY + "  Resource pack: " + packColor + formatMb(packBytes) + " / 50.0 MB" + packLimitNote
+                + ChatColor.GRAY + " (" + shortHash + ")");
+    }
+
     private void station(CommandSender sender, String name) {
         if (name.isEmpty()) {
             sender.sendMessage(ChatColor.GRAY + "Stations (/radio station <name>):");
@@ -448,8 +507,22 @@ public final class RadioPlugin extends JavaPlugin implements Listener {
         call(req, body -> {
             String[] parts = body.trim().split("\t", 4);
             who.sendMessage(ChatColor.GREEN + "Added " + (parts.length == 4 ? parts[3] : body) + " to " + station + ".");
-            refresh();
+            refresh(() -> warnPackSize(who));
         }, error -> who.sendMessage(ChatColor.RED + "Download failed: " + error));
+    }
+
+    private void warnPackSize(CommandSender who) {
+        if (packBytes > MAX_PACK_BYTES) {
+            who.sendMessage(ChatColor.RED + "Warning: radio.zip is " + formatMb(packBytes)
+                    + " / 50.0 MB — Minecraft 1.8 clients will reject it! Remove some songs.");
+        } else if (packBytes >= WARN_PACK_BYTES) {
+            who.sendMessage(ChatColor.YELLOW + "Heads up: radio.zip is " + formatMb(packBytes)
+                    + " / 50.0 MB (near the 1.8 client limit).");
+        }
+    }
+
+    private static String formatMb(long bytes) {
+        return String.format(Locale.ROOT, "%.1f", bytes / (1024.0 * 1024.0));
     }
 
     private void remove(CommandSender who, Song song) {

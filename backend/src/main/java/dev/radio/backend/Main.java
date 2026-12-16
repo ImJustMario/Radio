@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit;
  * <p>API (plain text, UTF-8):
  * <ul>
  *   <li>GET /radio.zip - the resource pack, public</li>
- *   <li>GET /songs - first line "packHash\tchunkSeconds", then "id\tchunks\tstation\ttitle" per song</li>
+ *   <li>GET /songs - first line "packHash\tchunkSeconds\tpackBytes", then "id\tchunks\tstation\ttitle" per song</li>
  *   <li>POST /download?station=name - body is a link or search text; answers a song line when done</li>
  *   <li>POST /remove - body is a song id</li>
  *   <li>GET /search?q=text - "videoId\ttitle" per result</li>
@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class Main {
 
-    private record State(List<Song> songs, String hash) {
+    private record State(List<Song> songs, String hash, long packBytes) {
     }
 
     private static volatile State state;
@@ -74,9 +74,27 @@ public final class Main {
         http.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
 
         http.createContext("/radio.zip", ex -> {
+            String method = ex.getRequestMethod();
+            if (!method.equals("GET") && !method.equals("HEAD")) {
+                reply(ex, 405, "use GET or HEAD");
+                return;
+            }
             File pack = store.packFile();
+            if (!pack.isFile()) {
+                reply(ex, 404, "no pack");
+                return;
+            }
+            long length = pack.length();
             ex.getResponseHeaders().set("Content-Type", "application/zip");
-            ex.sendResponseHeaders(200, pack.length());
+            ex.getResponseHeaders().set("Cache-Control",
+                    query(ex, "v").isEmpty() ? "no-cache" : "public, max-age=31536000, immutable");
+            if (method.equals("HEAD")) {
+                ex.getResponseHeaders().set("Content-Length", String.valueOf(length));
+                ex.sendResponseHeaders(200, -1);
+                ex.close();
+                return;
+            }
+            ex.sendResponseHeaders(200, length);
             try (var body = ex.getResponseBody()) {
                 Files.copy(pack.toPath(), body);
             }
@@ -84,7 +102,7 @@ public final class Main {
 
         http.createContext("/songs", authed(auth, ex -> {
             State s = state;
-            StringBuilder out = new StringBuilder(s.hash() + "\t" + chunkSeconds + "\n");
+            StringBuilder out = new StringBuilder(s.hash() + "\t" + chunkSeconds + "\t" + s.packBytes() + "\n");
             for (Song song : s.songs()) out.append(line(song)).append('\n');
             reply(ex, 200, out.toString());
         }));
@@ -236,9 +254,10 @@ public final class Main {
     private static void refresh(Songs store) throws Exception {
         List<Song> songs = store.loadAll();
         String hash = store.buildPack(songs);
-        state = new State(songs, hash);
+        long packBytes = store.packFile().length();
+        state = new State(songs, hash, packBytes);
         radio.setSongs(songs, hash);
-        if (store.packFile().length() > Songs.MAX_PACK_BYTES) {
+        if (packBytes > Songs.MAX_PACK_BYTES) {
             System.out.println("WARNING: radio.zip is over 50 MB; 1.8 clients will refuse it. Delete some songs/ folders.");
         }
     }

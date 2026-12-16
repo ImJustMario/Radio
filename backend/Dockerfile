@@ -1,4 +1,13 @@
-# Build context: this backend/ folder, after `gradlew :backend:build` (the jar comes from build/libs).
+# Build context: repository root (configured in backend/docker-compose.yml).
+FROM eclipse-temurin:25-jdk AS builder
+
+WORKDIR /src
+COPY gradlew settings.gradle.kts ./
+COPY gradle gradle
+COPY backend/build.gradle.kts backend/
+COPY backend/src backend/src
+RUN chmod +x gradlew && ./gradlew :backend:jar --no-daemon
+
 FROM eclipse-temurin:25-jre
 
 # ffmpeg cuts the songs; yt-dlp is the standalone build, so no Python is needed.
@@ -8,7 +17,7 @@ RUN apt-get update \
     && curl -fsSL -o /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
     && chmod +x /usr/local/bin/yt-dlp
 
-COPY build/libs/radio-backend.jar /app/radio-backend.jar
+COPY --from=builder /src/backend/build/libs/radio-backend.jar /app/radio-backend.jar
 
 # backend.properties, playlist.txt and songs/ live here; mount it to keep them.
 WORKDIR /data
