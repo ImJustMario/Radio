@@ -132,7 +132,18 @@ public final class ControlsGui extends RadioGui {
         List<String> infoLore = new ArrayList<>();
         infoLore.add("&7Emisora: " + meta.color() + meta.frequency() + " &f" + meta.displayName());
         infoLore.add("&7Oyentes: &f" + manager.listenersOf(s.name).size() + " &8│ &7En cola: &e" + s.queue.size());
-        if (song != null) {
+        PersonalPlayer fb = manager.getFallbackPlayer(viewer.getUniqueId());
+        Song fbSong = fb != null ? fb.currentSong() : null;
+        if (fbSong != null) {
+            int elapsed = fb.elapsedSeconds(now, manager.getChunkNanos());
+            int total = fbSong.durationSeconds(chunkSec);
+            infoLore.add("&7Sonando (tu bloque): &f" + TextUtil.truncate(fbSong.title(), 28));
+            infoLore.add("&7Estado: &a▶ Continuo &8(sin cortes)");
+            infoLore.add(TextUtil.progressBar(elapsed, total, 14, "&a"));
+            if (song != null) {
+                infoLore.add("&eEn vivo ahora: &7" + TextUtil.truncate(song.title(), 26) + " &8(/radio update)");
+            }
+        } else if (song != null) {
             int elapsed = s.elapsedSeconds(now, manager.getChunkNanos());
             int total = song.durationSeconds(chunkSec);
             infoLore.add("&7Sonando: &f" + TextUtil.truncate(song.title(), 32));

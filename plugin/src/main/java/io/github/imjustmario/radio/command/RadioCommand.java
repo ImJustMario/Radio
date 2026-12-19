@@ -418,10 +418,18 @@ public final class RadioCommand extends BaseCommand {
 
     @Subcommand("spotify|sp|import")
     @CommandPermission("radio.admin")
-    @CommandCompletion("@nothing @stations")
-    @Syntax("[url] [emisora]")
-    @Description("Importa canciones desde una playlist, álbum o canción de Spotify.")
+    @CommandCompletion("retry|failed @stations")
+    @Syntax("[url|retry|failed] [emisora]")
+    @Description("Importa canciones desde Spotify, ve errores o reintenta las fallidas.")
     public void onSpotify(Player player, @Optional String url, @Optional String targetStation) {
+        if ("retry".equalsIgnoreCase(url) || "reintentar".equalsIgnoreCase(url)) {
+            manager.retryFailedSpotifyImport(player);
+            return;
+        }
+        if ("failed".equalsIgnoreCase(url) || "fallidas".equalsIgnoreCase(url)) {
+            manager.showFailedSpotifyImport(player);
+            return;
+        }
         String station = (targetStation != null && !targetStation.isBlank())
                 ? targetStation.toLowerCase(Locale.ROOT)
                 : manager.stationOf(player).name;

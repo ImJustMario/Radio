@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "io.github.imjustmario.radio"
-version = "2.1.0"
+version = "2.1.1"
 
 repositories {
     mavenCentral()

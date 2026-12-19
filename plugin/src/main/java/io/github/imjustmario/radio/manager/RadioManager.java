@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -64,6 +65,8 @@ public final class RadioManager implements Listener {
     private final Map<UUID, String> listening = new HashMap<>();
     /** Players currently listening on-demand (personal song/playlist mode). */
     private final Map<UUID, PersonalPlayer> personalPlayers = new HashMap<>();
+    /** Seamless local-pack fallback players for live listeners when the global station plays a song outside their pack. */
+    private final Map<UUID, PersonalPlayer> fallbackPlayers = new HashMap<>();
     /** Dynamic <= 45 MB pack each player currently has loaded. */
     private final Map<UUID, LoadedPack> loadedPacks = new HashMap<>();
     /** Number of live songs heard on the player's currently loaded pack. */
@@ -82,8 +85,14 @@ public final class RadioManager implements Listener {
     private final Map<UUID, SpotifyPrompt> spotifyPrompts = new ConcurrentHashMap<>();
     /** Admins currently running a sequential Spotify batch import. */
     private final Set<UUID> activeImports = ConcurrentHashMap.newKeySet();
+    /** Failed tracks from each admin's most recent Spotify import, for one-click retry. */
+    private final Map<UUID, FailedSpotifyImport> lastFailedImports = new HashMap<>();
 
     private record SpotifyPrompt(long expiresAt, String targetStation) {
+    }
+
+    private record FailedSpotifyImport(String stationName, String playlistName,
+                                       List<SpotifyTrack> tracks, Map<String, String> errors) {
     }
 
     private String publicUrl;
@@ -125,6 +134,7 @@ public final class RadioManager implements Listener {
     public void shutdown() {
         listening.clear();
         personalPlayers.clear();
+        fallbackPlayers.clear();
         loadedPacks.clear();
         songsHeardOnPack.clear();
         promptedMissingSong.clear();
@@ -132,6 +142,7 @@ public final class RadioManager implements Listener {
         voteSkips.clear();
         audioBusyUntil.clear();
         lastAudioSource.clear();
+        lastFailedImports.clear();
     }
 
     // ---- accessors ----
@@ -170,6 +181,10 @@ public final class RadioManager implements Listener {
 
     public PersonalPlayer getPersonalPlayer(UUID uuid) {
         return personalPlayers.get(uuid);
+    }
+
+    public PersonalPlayer getFallbackPlayer(UUID uuid) {
+        return fallbackPlayers.get(uuid);
     }
 
     public boolean isListening(UUID uuid) {
@@ -438,12 +453,14 @@ public final class RadioManager implements Listener {
                 UUID pid = p.getUniqueId();
                 LoadedPack lp = loadedPacks.get(pid);
                 if (lp != null && !lp.contains(song.id())) {
+                    ensureFallbackPlayer(p, s, lp, now);
                     if (!song.id().equals(promptedMissingSong.get(pid))) {
                         promptedMissingSong.put(pid, song.id());
                         offerLoadMissingSong(p, getStationMeta(s.name), song);
                     }
                     continue;
                 }
+                fallbackPlayers.remove(pid);
                 if (!canPlayChunk(pid, source, now)) continue;
                 if (chunk == 0) {
                     sendNowPlaying(p, meta, song);
@@ -471,6 +488,55 @@ public final class RadioManager implements Listener {
             }
             playAudioChunk(p, source, song.key(chunk), now);
         }
+
+        for (Map.Entry<UUID, PersonalPlayer> entry : new ArrayList<>(fallbackPlayers.entrySet())) {
+            UUID pid = entry.getKey();
+            Player p = plugin.getServer().getPlayer(pid);
+            if (p == null || !listening.containsKey(pid) || personalPlayers.containsKey(pid)) {
+                fallbackPlayers.remove(pid);
+                continue;
+            }
+            String stName = listening.get(pid);
+            Station st = stName == null ? null : stations.get(stName);
+            LoadedPack lp = loadedPacks.get(pid);
+            if (st != null && st.song() != null && (lp == null || lp.contains(st.song().id()))) {
+                fallbackPlayers.remove(pid);
+                continue;
+            }
+            PersonalPlayer fb = entry.getValue();
+            int chunk = fb.due(now, chunkNanos);
+            if (chunk < 0) continue;
+            Song fbSong = fb.currentSong();
+            if (fbSong == null || (lp != null && !lp.contains(fbSong.id()))) continue;
+            String source = "fallback:" + fb.streamId;
+            if (!canPlayChunk(pid, source, now)) continue;
+            if (chunk == 0 && st != null) {
+                StationMeta meta = getStationMeta(st.name);
+                p.sendMessage(TextUtil.color(meta.color() + "♪ " + meta.frequency() + " &8(tu bloque) » &f" + fbSong.title()));
+                onSongHeardOnPack(p, lp);
+            }
+            playAudioChunk(p, source, fbSong.key(chunk), now);
+        }
+    }
+
+    private void ensureFallbackPlayer(Player p, Station s, LoadedPack lp, long now) {
+        UUID pid = p.getUniqueId();
+        if (fallbackPlayers.containsKey(pid)) return;
+        List<Song> local = new ArrayList<>();
+        for (Song candidate : s.songs) {
+            if (lp.contains(candidate.id())) local.add(candidate);
+        }
+        if (local.isEmpty()) {
+            for (Song candidate : getAllSongs()) {
+                if (lp.contains(candidate.id())) local.add(candidate);
+            }
+        }
+        if (local.isEmpty()) return;
+        Collections.shuffle(local);
+        StationMeta meta = getStationMeta(s.name);
+        PersonalPlayer fb = new PersonalPlayer(meta.displayName(), local, 0, readyAt(pid, now));
+        fb.shuffle = s.shuffle;
+        fallbackPlayers.put(pid, fb);
     }
 
     private void tickGuis() {
@@ -505,6 +571,7 @@ public final class RadioManager implements Listener {
     public void turnOff(Player p) {
         listening.remove(p.getUniqueId());
         personalPlayers.remove(p.getUniqueId());
+        fallbackPlayers.remove(p.getUniqueId());
         backend.saveListener(p.getUniqueId(), null, error ->
                 plugin.getLogger().warning("Could not save " + p.getName() + "'s station: " + error));
         p.sendMessage(TextUtil.color("&7Radio apagada. Usa &e/radio &7para volver a escuchar."));
@@ -514,6 +581,7 @@ public final class RadioManager implements Listener {
     public void tuneIn(Player p, String station) {
         String previousStation = listening.get(p.getUniqueId());
         boolean wasPersonal = personalPlayers.remove(p.getUniqueId()) != null;
+        fallbackPlayers.remove(p.getUniqueId());
         listening.put(p.getUniqueId(), station);
         Station st = stations.computeIfAbsent(station, Station::new);
         backend.saveListener(p.getUniqueId(), station, error ->
@@ -587,6 +655,7 @@ public final class RadioManager implements Listener {
             startAt = Math.max(startAt, now + 2_500_000_000L);
         }
         PersonalPlayer pp = new PersonalPlayer(label, tracks, startIndex, startAt);
+        fallbackPlayers.remove(p.getUniqueId());
         personalPlayers.put(p.getUniqueId(), pp);
         Song song = pp.currentSong();
         if (startAt > now) {
@@ -642,6 +711,7 @@ public final class RadioManager implements Listener {
         String target = listening.getOrDefault(p.getUniqueId(), MAIN);
         boolean waiting = audioBusyUntil.getOrDefault(p.getUniqueId(), 0L) > System.nanoTime();
         personalPlayers.remove(p.getUniqueId());
+        fallbackPlayers.remove(p.getUniqueId());
         listening.put(p.getUniqueId(), target);
         stations.computeIfAbsent(target, Station::new);
         backend.saveListener(p.getUniqueId(), target, error ->
@@ -801,13 +871,15 @@ public final class RadioManager implements Listener {
                 + (finalPlaylistName != null ? " &8│ &7Playlist: &d" + finalPlaylistName : "")));
         player.sendMessage(TextUtil.color("&8&m--------------------------------"));
 
-        downloadNextSpotifyTrack(player, stationName, finalPlaylistName, selected, 0, 0, 0);
+        downloadNextSpotifyTrack(player, stationName, finalPlaylistName, selected, 0, 0,
+                new ArrayList<>(), new LinkedHashMap<>());
     }
 
     private void downloadNextSpotifyTrack(Player player, String stationName, String playlistName,
-                                          List<SpotifyTrack> tracks, int index, int succeeded, int failed) {
+                                          List<SpotifyTrack> tracks, int index, int succeeded,
+                                          List<SpotifyTrack> failedTracks, Map<String, String> failedReasons) {
         if (index >= tracks.size()) {
-            finishSpotifyImport(player, stationName, playlistName, succeeded, failed, tracks.size());
+            finishSpotifyImport(player, stationName, playlistName, succeeded, failedTracks, failedReasons, tracks.size());
             return;
         }
         SpotifyTrack track = tracks.get(index);
@@ -827,22 +899,42 @@ public final class RadioManager implements Listener {
             if (player.isOnline()) {
                 player.sendMessage(TextUtil.color("&a[Spotify] ✔ &7(&f" + num + "&7/&f" + total + "&7) Añadida: &f" + title));
             }
-            downloadNextSpotifyTrack(player, stationName, playlistName, tracks, index + 1, succeeded + 1, failed);
+            plugin.getServer().getScheduler().runTaskLater(plugin,
+                    () -> downloadNextSpotifyTrack(player, stationName, playlistName, tracks, index + 1,
+                            succeeded + 1, failedTracks, failedReasons),
+                    20L);
         }, error -> {
+            String reason = error == null || error.isBlank() ? "error desconocido" : error.trim();
+            failedTracks.add(track);
+            failedReasons.put(track.displayTitle(), reason);
             if (player.isOnline()) {
                 player.sendMessage(TextUtil.color("&c[Spotify] ✖ &7(&f" + num + "&7/&f" + total + "&7) Falló &f"
-                        + track.displayTitle() + "&7: " + error));
+                        + track.displayTitle() + "&7: " + reason));
             }
-            downloadNextSpotifyTrack(player, stationName, playlistName, tracks, index + 1, succeeded, failed + 1);
+            plugin.getServer().getScheduler().runTaskLater(plugin,
+                    () -> downloadNextSpotifyTrack(player, stationName, playlistName, tracks, index + 1,
+                            succeeded, failedTracks, failedReasons),
+                    20L);
         });
     }
 
     private void finishSpotifyImport(Player player, String stationName, String playlistName,
-                                     int succeeded, int failed, int total) {
+                                     int succeeded, List<SpotifyTrack> failedTracks,
+                                     Map<String, String> failedReasons, int total) {
+        int failed = failedTracks.size();
+        if (failed > 0) {
+            lastFailedImports.put(player.getUniqueId(),
+                    new FailedSpotifyImport(stationName, playlistName, new ArrayList<>(failedTracks),
+                            new LinkedHashMap<>(failedReasons)));
+        } else {
+            lastFailedImports.remove(player.getUniqueId());
+        }
+
         if (succeeded == 0) {
             activeImports.remove(player.getUniqueId());
             if (player.isOnline()) {
                 player.sendMessage(TextUtil.color("&c[Spotify] No se pudo descargar ninguna canción (" + failed + "/" + total + " fallaron)."));
+                sendRetryButton(player, failedTracks, failedReasons);
             }
             return;
         }
@@ -872,6 +964,9 @@ public final class RadioManager implements Listener {
                 tuneBtn.addExtra(plBtn);
             }
             player.spigot().sendMessage(tuneBtn);
+            if (failed > 0) {
+                sendRetryButton(player, failedTracks, failedReasons);
+            }
             player.sendMessage(TextUtil.color("&8&m--------------------------------"));
         }), err -> {
             activeImports.remove(player.getUniqueId());
@@ -879,6 +974,56 @@ public final class RadioManager implements Listener {
                 player.sendMessage(TextUtil.color("&c[Spotify] Las canciones se descargaron pero falló al empaquetar: " + err));
             }
         });
+    }
+
+    private void sendRetryButton(Player player, List<SpotifyTrack> failedTracks, Map<String, String> failedReasons) {
+        StringBuilder hover = new StringBuilder("&eCanciones fallidas:\n");
+        int limit = Math.min(5, failedTracks.size());
+        for (int i = 0; i < limit; i++) {
+            String title = failedTracks.get(i).displayTitle();
+            String reason = failedReasons.getOrDefault(title, "error");
+            hover.append("&c✖ &f").append(TextUtil.truncate(title, 30))
+                    .append(" &7(").append(TextUtil.truncate(reason, 36)).append(")\n");
+        }
+        if (failedTracks.size() > limit) {
+            hover.append("&7... y ").append(failedTracks.size() - limit).append(" más");
+        }
+        TextComponent retryBtn = new TextComponent(TextUtil.color("&e&l[↻ Reintentar " + failedTracks.size() + " fallidas] "));
+        retryBtn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio spotify retry"));
+        retryBtn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                new ComponentBuilder(TextUtil.color(hover.toString().trim())).create()));
+
+        TextComponent listBtn = new TextComponent(TextUtil.color("&7[Ver motivos]"));
+        listBtn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio spotify failed"));
+        listBtn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                new ComponentBuilder(TextUtil.color("&7Muestra la lista completa con el error de cada canción")).create()));
+        retryBtn.addExtra(listBtn);
+        player.spigot().sendMessage(retryBtn);
+    }
+
+    public void retryFailedSpotifyImport(Player player) {
+        FailedSpotifyImport prev = lastFailedImports.remove(player.getUniqueId());
+        if (prev == null || prev.tracks().isEmpty()) {
+            player.sendMessage(TextUtil.color("&7No tienes canciones fallidas pendientes de reintentar."));
+            return;
+        }
+        importSpotifyTracks(player, prev.stationName(), prev.playlistName(), prev.tracks());
+    }
+
+    public void showFailedSpotifyImport(Player player) {
+        FailedSpotifyImport prev = lastFailedImports.get(player.getUniqueId());
+        if (prev == null || prev.tracks().isEmpty()) {
+            player.sendMessage(TextUtil.color("&7No hay canciones fallidas de tu última importación."));
+            return;
+        }
+        player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+        player.sendMessage(TextUtil.color("&c&l✖ Canciones fallidas &8(" + prev.tracks().size() + ")"));
+        for (SpotifyTrack t : prev.tracks()) {
+            String reason = prev.errors().getOrDefault(t.displayTitle(), "error desconocido");
+            player.sendMessage(TextUtil.color("  &c• &f" + t.displayTitle() + " &8— &7" + reason));
+        }
+        sendRetryButton(player, prev.tracks(), prev.errors());
+        player.sendMessage(TextUtil.color("&8&m--------------------------------"));
     }
 
     public void removeSong(CommandSender who, Song song) {
@@ -979,6 +1124,7 @@ public final class RadioManager implements Listener {
         }
         songsHeardOnPack.put(id, 0);
         promptedMissingSong.remove(id);
+        fallbackPlayers.remove(id);
         String url = publicUrl + "/pack/" + pack.hash() + ".zip";
         try {
             Object handle = p.getClass().getMethod("getHandle").invoke(p);
@@ -1101,12 +1247,12 @@ public final class RadioManager implements Listener {
     }
 
     private void offerLoadMissingSong(Player p, StationMeta meta, Song song) {
-        TextComponent text = new TextComponent(TextUtil.color(meta.color() + "♫ [" + meta.frequency() + "] &7Sonando &f"
-                + TextUtil.truncate(song.title(), 26) + " &7(en otro bloque). "));
+        TextComponent text = new TextComponent(TextUtil.color(meta.color() + "♫ [" + meta.frequency()
+                + "] &7La emisora pasó a otro bloque &8(sigues escuchando tu bloque actual). "));
         TextComponent btn = new TextComponent(TextUtil.color("&a&l[Click para cargar nuevas canciones]"));
         btn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio update"));
         btn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
-                new ComponentBuilder(TextUtil.color("&7Carga el bloque de audio que incluye esta canción")).create()));
+                new ComponentBuilder(TextUtil.color("&7En vivo ahora: &f" + TextUtil.truncate(song.title(), 32))).create()));
         text.addExtra(btn);
         p.spigot().sendMessage(text);
     }
@@ -1176,9 +1322,11 @@ public final class RadioManager implements Listener {
         packRequestsInFlight.remove(id);
         listening.remove(id);
         personalPlayers.remove(id);
+        fallbackPlayers.remove(id);
         audioBusyUntil.remove(id);
         lastAudioSource.remove(id);
         spotifyPrompts.remove(id);
+        lastFailedImports.remove(id);
         voteSkips.values().forEach(set -> set.remove(id));
     }
 }

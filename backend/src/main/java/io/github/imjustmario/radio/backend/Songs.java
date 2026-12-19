@@ -31,14 +31,65 @@ final class Songs {
     private final String ffmpeg;
     private final int chunkSeconds;
     private final String quality;
+    private final List<String> jsRuntimes;
 
     Songs(File dir, String ytdlp, String ffmpeg, int chunkSeconds, String quality) {
+        this(dir, ytdlp, ffmpeg, chunkSeconds, quality, "auto");
+    }
+
+    Songs(File dir, String ytdlp, String ffmpeg, int chunkSeconds, String quality, String jsRuntimesConfig) {
         this.dir = dir;
         this.ytdlp = ytdlp;
         this.ffmpeg = ffmpeg;
         this.chunkSeconds = chunkSeconds;
         this.quality = quality;
+        this.jsRuntimes = resolveJsRuntimes(jsRuntimesConfig);
+        if (!this.jsRuntimes.isEmpty()) {
+            System.out.println("yt-dlp JS runtimes: " + String.join(", ", this.jsRuntimes));
+        }
         dir.mkdirs();
+    }
+
+    private static List<String> resolveJsRuntimes(String config) {
+        if (config == null || config.isBlank() || config.equalsIgnoreCase("none")) {
+            return List.of();
+        }
+        if (!config.equalsIgnoreCase("auto")) {
+            return Arrays.stream(config.split(","))
+                    .map(String::trim)
+                    .filter(s -> !s.isEmpty())
+                    .toList();
+        }
+        List<String> found = new ArrayList<>();
+        for (String candidate : List.of("deno", "node", "bun", "quickjs")) {
+            if (isExecutableAvailable(candidate)) {
+                found.add(candidate);
+            }
+        }
+        return found;
+    }
+
+    private static boolean isExecutableAvailable(String name) {
+        try {
+            Process p = new ProcessBuilder(name, "--version")
+                    .redirectErrorStream(true)
+                    .start();
+            boolean finished = p.waitFor(3, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                return false;
+            }
+            return p.exitValue() == 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void addJsRuntimeArgs(List<String> cmd) {
+        for (String rt : jsRuntimes) {
+            cmd.add("--js-runtimes");
+            cmd.add(rt);
+        }
     }
 
     File dir() {
@@ -126,12 +177,8 @@ final class Songs {
         if (!station.matches(STATION_PATTERN)) throw new IOException("bad station name: " + station);
         File folder = newFolder();
         try {
-            String target = input.startsWith("http://") || input.startsWith("https://") ? input : "ytsearch1:" + input;
-            List<String> out = run(List.of(ytdlp, "--encoding", "utf-8", "-f", "bestaudio", "--no-playlist", "--no-progress", "--no-simulate",
-                    // A live stream never ends and a long mix would fill the 50 MB pack on its own.
-                    "--match-filter", "!is_live & duration < 900",
-                    "--print", "after_move:title", "--print", "after_move:filepath",
-                    "-o", new File(folder, "src.%(ext)s").getPath(), "--", target), 600);
+            boolean isUrl = input.startsWith("http://") || input.startsWith("https://");
+            List<String> out = downloadWithFallback(input, isUrl, folder);
             if (out.size() < 2) throw new IOException("nothing found, or it is live or over 15 minutes: " + input);
             String title = out.get(out.size() - 2);
             if (titleOverride != null && !titleOverride.isBlank()) {
@@ -149,6 +196,85 @@ final class Songs {
         } catch (Exception e) {
             deleteTree(folder.toPath());
             throw e;
+        }
+    }
+
+    private List<String> downloadWithFallback(String input, boolean isUrl, File folder) throws Exception {
+        String outputTemplate = new File(folder, "src.%(ext)s").getPath();
+        String target1 = isUrl ? input : "ytsearch1:" + input;
+        Exception lastError;
+
+        // Attempt 1: standard yt-dlp with auto-detected JS runtimes
+        try {
+            return runYtDlpDownload(target1, outputTemplate, null, null);
+        } catch (Exception e) {
+            lastError = e;
+        }
+
+        cleanPartialDownloads(folder);
+        Thread.sleep(1500);
+
+        // Attempt 2: fallback player_client (helps bypass intermittent YouTube 403 errors)
+        try {
+            return runYtDlpDownload(target1, outputTemplate, "youtube:player_client=android_vr,web", null);
+        } catch (Exception e) {
+            lastError = e;
+        }
+
+        // Attempt 3 (search queries only): try the 2nd YouTube search result in case #1 is blocked or >15 min
+        if (!isUrl) {
+            cleanPartialDownloads(folder);
+            Thread.sleep(1000);
+            try {
+                return runYtDlpDownload("ytsearch2:" + input, outputTemplate, null, "2");
+            } catch (Exception e) {
+                lastError = e;
+            }
+        }
+        throw lastError;
+    }
+
+    private List<String> runYtDlpDownload(String target, String outputTemplate,
+                                          String extractorArgs, String playlistItems) throws Exception {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(ytdlp);
+        addJsRuntimeArgs(cmd);
+        cmd.addAll(List.of(
+                "--encoding", "utf-8",
+                "-f", "bestaudio",
+                "--retries", "3",
+                "--fragment-retries", "3",
+                "--no-progress",
+                "--no-simulate",
+                "--match-filter", "!is_live & duration < 900",
+                "--print", "after_move:title",
+                "--print", "after_move:filepath",
+                "-o", outputTemplate
+        ));
+        if (playlistItems != null) {
+            cmd.add("--playlist-items");
+            cmd.add(playlistItems);
+        } else {
+            cmd.add("--no-playlist");
+        }
+        if (extractorArgs != null) {
+            cmd.add("--extractor-args");
+            cmd.add(extractorArgs);
+        }
+        cmd.add("--");
+        cmd.add(target);
+        return run(cmd, 600);
+    }
+
+    private static void cleanPartialDownloads(File folder) {
+        File[] files = folder.listFiles((d, name) -> name.startsWith("src."));
+        if (files == null) return;
+        for (File f : files) {
+            try {
+                Files.deleteIfExists(f.toPath());
+            } catch (IOException ignored) {
+                // best effort
+            }
         }
     }
 
@@ -175,8 +301,12 @@ final class Songs {
     /** yt-dlp search results as {video id, title} pairs. */
     List<String[]> search(String query, int count) throws Exception {
         List<String[]> results = new ArrayList<>();
-        for (String line : run(List.of(ytdlp, "--encoding", "utf-8", "--flat-playlist", "--print", "%(id)s %(title)s",
-                "--", "ytsearch" + count + ":" + query), 60)) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(ytdlp);
+        addJsRuntimeArgs(cmd);
+        cmd.addAll(List.of("--encoding", "utf-8", "--flat-playlist", "--print", "%(id)s %(title)s",
+                "--", "ytsearch" + count + ":" + query));
+        for (String line : run(cmd, 60)) {
             String[] parts = line.split(" ", 2);
             if (parts.length == 2 && parts[0].matches("[A-Za-z0-9_-]{11}")) results.add(parts);
         }
@@ -235,13 +365,11 @@ final class Songs {
         return e;
     }
 
-    /** Runs a program without a shell and returns its output lines; its errors go to log.txt. */
+    /** Runs a program without a shell and returns its output lines; stderr is logged and summarized on failure. */
     private List<String> run(List<String> command, int timeoutSeconds) throws Exception {
         File log = new File(dir, "log.txt");
-        Process process = new ProcessBuilder(command)
-                .redirectError(ProcessBuilder.Redirect.appendTo(log))
-                .start();
-        // Read on another thread, so a process that hangs without closing its output still times out.
+        Process process = new ProcessBuilder(command).start();
+        // Read stdout and stderr on separate threads so pipes cannot fill up or block timeouts.
         var output = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
             try (var in = process.getInputStream()) {
                 return new String(in.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
@@ -249,12 +377,66 @@ final class Songs {
                 return List.<String>of();
             }
         });
+        var errors = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            try (var err = process.getErrorStream()) {
+                return new String(err.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+            } catch (IOException e) {
+                return List.<String>of();
+            }
+        });
+        String exeName = new File(command.getFirst()).getName();
         if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
             process.destroyForcibly();
-            throw new IOException(new File(command.getFirst()).getName() + " timed out");
+            throw new IOException(exeName + " timed out");
         }
-        if (process.exitValue() != 0) throw new IOException(new File(command.getFirst()).getName() + " failed, see " + log);
+        List<String> stderrLines = errors.get();
+        if (!stderrLines.isEmpty()) {
+            appendLog(log, exeName, stderrLines);
+        }
+        if (process.exitValue() != 0) {
+            String reason = extractErrorReason(stderrLines);
+            throw new IOException(reason.isEmpty() ? exeName + " failed, see " + log : exeName + " failed: " + reason);
+        }
         return output.get();
+    }
+
+    private synchronized void appendLog(File log, String exeName, List<String> lines) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("[").append(java.time.Instant.now()).append("] ").append(exeName).append('\n');
+            for (String line : lines) {
+                sb.append(line).append('\n');
+            }
+            Files.writeString(log.toPath(), sb.toString(), StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (IOException ignored) {
+            // best effort logging
+        }
+    }
+
+    static String extractErrorReason(List<String> stderrLines) {
+        if (stderrLines == null || stderrLines.isEmpty()) return "";
+        String chosen = "";
+        for (int i = stderrLines.size() - 1; i >= 0; i--) {
+            String line = stderrLines.get(i).trim();
+            if (line.startsWith("ERROR:")) {
+                chosen = line.substring("ERROR:".length()).trim();
+                break;
+            }
+        }
+        if (chosen.isEmpty()) {
+            for (int i = stderrLines.size() - 1; i >= 0; i--) {
+                String line = stderrLines.get(i).trim();
+                if (!line.isEmpty() && !line.startsWith("WARNING:")) {
+                    chosen = line;
+                    break;
+                }
+            }
+        }
+        if (chosen.length() > 140) {
+            chosen = chosen.substring(0, 137) + "...";
+        }
+        return chosen;
     }
 
     private static void deleteTree(Path root) throws IOException {

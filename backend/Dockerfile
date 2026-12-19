@@ -10,9 +10,9 @@ RUN chmod +x gradlew && ./gradlew :backend:jar --no-daemon
 
 FROM eclipse-temurin:25-jre
 
-# ffmpeg cuts the songs; yt-dlp is the standalone build, so no Python is needed.
+# ffmpeg cuts the songs; nodejs gives yt-dlp a JS runtime for YouTube; yt-dlp is the standalone build, so no Python is needed.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+    && apt-get install -y --no-install-recommends ffmpeg nodejs ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL -o /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
     && chmod +x /usr/local/bin/yt-dlp

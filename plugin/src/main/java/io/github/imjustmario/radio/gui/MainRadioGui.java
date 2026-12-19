@@ -78,12 +78,24 @@ public final class MainRadioGui extends RadioGui {
                 refresh();
             });
         } else {
+            PersonalPlayer fb = manager.getFallbackPlayer(viewer.getUniqueId());
+            Song fbSong = fb != null ? fb.currentSong() : null;
             Song song = station.song();
             int listeners = manager.listenersOf(station.name).size();
             npLore.add("&7Frecuencia: " + meta.color() + meta.frequency());
             npLore.add("&7Emisora: &f" + meta.displayName());
             npLore.add("&7Oyentes: &f" + listeners + " &8│ &7En cola: &e" + station.queue.size());
-            if (song != null) {
+            if (fbSong != null) {
+                int elapsed = fb.elapsedSeconds(now, manager.getChunkNanos());
+                int total = fbSong.durationSeconds(chunkSec);
+                npLore.add("");
+                npLore.add("&7Sonando (tu bloque): &f" + TextUtil.truncate(fbSong.title(), 30));
+                npLore.add("&7Estado: &a▶ Continuo &8(sin cortes)");
+                npLore.add(TextUtil.progressBar(elapsed, total, 14, "&a"));
+                if (song != null) {
+                    npLore.add("&eEn vivo ahora: &7" + TextUtil.truncate(song.title(), 26) + " &8(/radio update)");
+                }
+            } else if (song != null) {
                 int elapsed = station.elapsedSeconds(now, manager.getChunkNanos());
                 int total = song.durationSeconds(chunkSec);
                 npLore.add("");

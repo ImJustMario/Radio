@@ -76,4 +76,14 @@ class SongsTest {
         Songs store = new Songs(tmp.resolve("songs").toFile(), "yt-dlp", "ffmpeg", 5, "1");
         assertThrows(java.io.IOException.class, () -> store.validate(folder));
     }
+
+    @Test
+    void extractsLatestErrorReasonFromStderr() {
+        List<String> stderr = List.of(
+                "WARNING: [youtube] No supported JavaScript runtime could be found.",
+                "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        );
+        assertEquals("unable to download video data: HTTP Error 403: Forbidden", Songs.extractErrorReason(stderr));
+        assertEquals("", Songs.extractErrorReason(List.of()));
+    }
 }

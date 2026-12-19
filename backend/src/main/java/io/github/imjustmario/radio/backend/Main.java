@@ -54,7 +54,7 @@ public final class Main {
         Properties cfg = loadConfig(Path.of("backend.properties"));
         int chunkSeconds = Math.max(1, Integer.parseInt(cfg.getProperty("chunk-seconds")));
         Songs store = new Songs(new File("songs"), cfg.getProperty("yt-dlp"), cfg.getProperty("ffmpeg"), chunkSeconds,
-                cfg.getProperty("quality"));
+                cfg.getProperty("quality"), cfg.getProperty("js-runtimes"));
         packCache = new PackCache(store);
         radio = new Radio(chunkSeconds);
         refresh(store);
@@ -418,6 +418,8 @@ public final class Main {
         cfg.putIfAbsent("ffmpeg", "ffmpeg");
         // Vorbis quality, -1 (smallest) to 10. 1 fits about 35-40 songs in the 50 MB 1.8 allows.
         cfg.putIfAbsent("quality", "1");
+        // JS runtime(s) for yt-dlp (e.g. "auto", "node", "deno,node", or "none").
+        cfg.putIfAbsent("js-runtimes", "auto");
         if (cfg.getProperty("token", "").isBlank()) {
             byte[] token = new byte[24];
             new SecureRandom().nextBytes(token);
