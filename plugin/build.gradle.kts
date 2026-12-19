@@ -3,7 +3,7 @@ plugins {
     id("com.gradleup.shadow") version "9.3.1"
 }
 
-group = "dev.radio"
+group = "io.github.imjustmario.radio"
 version = "2.0.0"
 
 repositories {
@@ -40,9 +40,9 @@ tasks.jar {
 tasks.shadowJar {
     archiveFileName.set("Radio.jar")
     archiveClassifier.set("")
-    relocate("co.aikar.commands", "dev.radio.libs.acf")
-    relocate("co.aikar.locales", "dev.radio.libs.locales")
-    relocate("fr.mrmicky.fastinv", "dev.radio.libs.fastinv")
+    relocate("co.aikar.commands", "io.github.imjustmario.radio.libs.acf")
+    relocate("co.aikar.locales", "io.github.imjustmario.radio.libs.locales")
+    relocate("fr.mrmicky.fastinv", "io.github.imjustmario.radio.libs.fastinv")
 }
 
 tasks.build {

@@ -1,6 +1,6 @@
 name: Radio
 version: 2.0.0
-main: dev.radio.RadioPlugin
+main: io.github.imjustmario.radio.RadioPlugin
 description: Server-wide FM radio stations, selected queues, personal playlists and live menus.
 
 permissions:

@@ -2,8 +2,8 @@ plugins {
     java
 }
 
-group = "dev.radio"
-version = "1.0.0"
+group = "io.github.imjustmario.radio"
+version = "2.0.0"
 
 java {
     toolchain {
@@ -30,7 +30,7 @@ tasks.withType<JavaCompile> { options.encoding = "UTF-8" }
 tasks.test { useJUnitPlatform() }
 tasks.jar {
     archiveFileName.set("radio-backend.jar")
-    manifest { attributes("Main-Class" to "dev.radio.backend.Main") }
+    manifest { attributes("Main-Class" to "io.github.imjustmario.radio.backend.Main") }
     // One runnable jar: java -jar radio-backend.jar, and Check finds the decoder on the same classpath.
     from(configurations.runtimeClasspath.map { jars -> jars.map { zipTree(it) } })
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE

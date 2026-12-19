@@ -12,7 +12,7 @@ Songs are downloaded with `yt-dlp`, split into short stereo `.ogg` chunks with `
 ## Project Structure
 
 - `backend/` — Standalone Java HTTP server (`radio-backend.jar`) that manages songs, builds and serves `radio.zip`, tracks station playback state, and syncs listeners across servers. Includes a multi-stage `Dockerfile` and `docker-compose.yml`.
-- `plugin/` — Spigot 1.8.8 plugin (`Radio.jar`, Java 17+) that connects to the backend, sends the resource pack to listeners, plays synced audio chunks, and provides the `/radio` command.
+- `plugin/` — Spigot 1.8.8 plugin (`Radio.jar`, Java 17+) that connects to the backend, sends the resource pack to listeners, plays synced audio chunks, and provides FM radio menus (`FastInv`), ACF commands (`/radio`, `/fm`, `/musica`, `/music`), live song queues, personal playlists, and vote-skip.
 
 ## Requirements
 
@@ -79,21 +79,32 @@ public-url: ""
 
 ## Commands & Permissions
 
+Command aliases: `/radio`, `/fm`, `/musica`, `/music` (powered by Aikar's ACF with tab completion for stations and personal playlists).
+
 | Command | Description | Permission |
 | --- | --- | --- |
-| `/radio` | Toggle listening on/off | `radio.use` (default: `true`) |
-| `/radio list` | Show the current station's playlist | `radio.use` |
-| `/radio now` | Show the currently playing track and station state | `radio.use` |
-| `/radio info` | Show backend status, listeners, library count, and pack size | `radio.use` |
-| `/radio station [name]` | List stations or tune in to a station | `radio.use` |
+| `/radio` / `/radio menu` | Open the interactive FM radio menu (`FastInv`) | `radio.use` (default: `true`) |
+| `/radio toggle` (`on` / `off`) | Toggle listening on/off | `radio.use` |
+| `/radio station [name]` | Open the FM dial or tune in to a station | `radio.use` |
+| `/radio list` | Show the current station's songs (clickable to queue) | `radio.use` |
+| `/radio now` (`np`) | Show the currently playing track and progress bar | `radio.use` |
+| `/radio info` | Show backend status, listeners, queue, library count, and pack size | `radio.use` |
 | `/radio update` | Reload the latest resource pack | `radio.use` |
-| `/radio play [n]` | Resume or play song `#n` | `radio.admin` (default: `op`) |
+| `/radio voteskip` (`vs` / `skip`) | Vote to skip the current live track (or skip in Personal Mode) | `radio.use` |
+| `/radio live` | Return from Personal Mode to the live FM station | `radio.use` |
+| `/radio queue [n]` | View the selected live queue or queue song `#n` | `radio.queue` (default: `true`) |
+| `/radio playlist` (`pl`) | Open personal playlists (`Favoritas` + custom playlists) | `radio.use` |
+| `/radio playlist create\|delete\|play <name>` | Create, delete, or play a personal playlist | `radio.use` |
+| `/radio playlist add <playlist> <n>` | Add song `#n` to a personal playlist | `radio.use` |
+| `/radio play [n]` | Resume or play song `#n` live | `radio.admin` (default: `op`) |
 | `/radio pause` / `stop` | Pause or stop the current station | `radio.admin` |
-| `/radio next` / `prev` | Skip to next or previous song | `radio.admin` |
+| `/radio next` / `prev` | Skip to next or previous song live | `radio.admin` |
 | `/radio shuffle` / `loop` | Toggle shuffle or repeat | `radio.admin` |
+| `/radio clearqueue` | Clear the selected live queue | `radio.admin` |
 | `/radio search <text>` | Search YouTube and click to download | `radio.admin` |
 | `/radio download <url\|text>` | Download a track to the current station | `radio.admin` |
 | `/radio remove <n>` | Remove song `#n` from the station | `radio.admin` |
+| `/radio reload` | Reload `config.yml` and `playlists.yml` | `radio.admin` |
 
 > **Note:** Minecraft 1.8 clients reject server resource packs larger than 50 MB. At default `quality=1`, ~35–40 songs fit comfortably under that limit. Admins receive an in-game warning on `/radio download` when approaching or exceeding 50 MB, and `/radio info` always displays the current pack size.
 
