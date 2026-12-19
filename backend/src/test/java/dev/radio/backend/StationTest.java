@@ -82,4 +82,41 @@ class StationTest {
         assertEquals(0, s.current);
         assertEquals(700, s.startedAt);
     }
+
+    @Test
+    void queuePlaysInFifoOrderOnEndAndSkip() {
+        Station s = station(List.of(A, B, C));
+        assertTrue(s.enqueue("s3"));
+        assertTrue(s.enqueue("s1"));
+        assertFalse(s.enqueue("s3")); // duplicate ignored
+
+        assertTrue(s.update(3000));
+        assertEquals(2, s.current); // C plays first
+        assertEquals(List.of("s1"), s.queue);
+
+        s.skip(4000, 1);
+        assertEquals(0, s.current); // A plays next
+        assertTrue(s.queue.isEmpty());
+    }
+
+    @Test
+    void loopRepeatsBeforePoppingQueue() {
+        Station s = station(List.of(A, B, C));
+        s.loop = true;
+        s.enqueue("s3");
+        assertTrue(s.update(3000));
+        assertEquals(0, s.current);
+        assertEquals(List.of("s3"), s.queue);
+    }
+
+    @Test
+    void setSongsPrunesDeletedSongsFromQueue() {
+        Station s = station(List.of(A, B, C));
+        s.enqueue("s2");
+        s.enqueue("s3");
+        s.setSongs(List.of(A, C), 500);
+        assertEquals(List.of("s3"), s.queue);
+        s.clearQueue();
+        assertTrue(s.queue.isEmpty());
+    }
 }

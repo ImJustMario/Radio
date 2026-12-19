@@ -1,0 +1,267 @@
+package dev.radio.gui;
+
+import dev.radio.manager.RadioManager;
+import dev.radio.model.PersonalPlayer;
+import dev.radio.model.Song;
+import dev.radio.model.Station;
+import dev.radio.model.StationMeta;
+import dev.radio.util.ItemBuilder;
+import dev.radio.util.TextUtil;
+import java.util.ArrayList;
+import java.util.List;
+import org.bukkit.Material;
+import org.bukkit.entity.Player;
+
+/** Main FM Radio Hub menu. */
+public final class MainRadioGui extends RadioGui {
+
+    public MainRadioGui(RadioManager manager, Player viewer) {
+        super(45, "&8♫ &6Radio FM &8» &fEmisora", manager, viewer);
+        refresh();
+    }
+
+    @Override
+    public void refresh() {
+        fillBackground();
+        fillBorders();
+
+        // Subtle inner highlight row around center buttons
+        var accentPane = ItemBuilder.of(Material.STAINED_GLASS_PANE, (short) 8).name(" ").build();
+        for (int slot : new int[]{10, 11, 12, 13, 14, 15, 16, 19, 25, 28, 29, 30, 31, 32, 33, 34}) {
+            setItem(slot, accentPane);
+        }
+
+        Station station = manager.stationOf(viewer);
+        StationMeta meta = manager.getStationMeta(station.name);
+        PersonalPlayer pp = manager.getPersonalPlayer(viewer.getUniqueId());
+        boolean listening = manager.isListening(viewer.getUniqueId());
+        long now = System.nanoTime();
+        int chunkSec = manager.getChunkSeconds();
+
+        // Slot 4: Now Playing / Tuner
+        List<String> npLore = new ArrayList<>();
+        if (pp != null) {
+            Song song = pp.currentSong();
+            npLore.add("&7Modo: &bPersonal &8(" + pp.label + ")");
+            if (song != null) {
+                int elapsed = pp.elapsedSeconds(now, manager.getChunkNanos());
+                int total = song.durationSeconds(chunkSec);
+                npLore.add("&7Canción: &f" + TextUtil.truncate(song.title(), 34));
+                npLore.add("&7Estado: " + (pp.playing ? "&a▶ Reproduciendo" : "&c❚❚ Pausado"));
+                npLore.add("");
+                npLore.add(TextUtil.progressBar(elapsed, total, 14, "&b"));
+            } else {
+                npLore.add("&7Sin canciones cargadas.");
+            }
+            npLore.add("");
+            npLore.add("&e▸ Click &7para " + (pp.playing ? "pausar" : "reanudar"));
+            npLore.add("&b▸ Shift+Click &7para volver en vivo");
+            setItem(4, ItemBuilder.of(pp.playing ? Material.JUKEBOX : Material.RECORD_11)
+                    .name("&b&l♫ REPRODUCTOR PERSONAL")
+                    .lore(npLore)
+                    .glow(pp.playing)
+                    .build(), e -> {
+                playClick();
+                if (e.isShiftClick()) {
+                    manager.returnToLive(viewer);
+                } else if (pp.playing) {
+                    pp.pause(System.nanoTime(), manager.getChunkNanos());
+                } else {
+                    pp.play(System.nanoTime(), manager.getChunkNanos());
+                }
+                refresh();
+            });
+        } else {
+            Song song = station.song();
+            int listeners = manager.listenersOf(station.name).size();
+            npLore.add("&7Frecuencia: " + meta.color() + meta.frequency());
+            npLore.add("&7Emisora: &f" + meta.displayName());
+            npLore.add("&7Oyentes: &f" + listeners + " &8│ &7En cola: &e" + station.queue.size());
+            if (song != null) {
+                int elapsed = station.elapsedSeconds(now, manager.getChunkNanos());
+                int total = song.durationSeconds(chunkSec);
+                npLore.add("");
+                npLore.add("&7Sonando: &f" + TextUtil.truncate(song.title(), 34));
+                npLore.add("&7Estado: " + (station.playing ? "&a▶ EN VIVO" : "&c❚❚ Pausada")
+                        + (station.shuffle ? " &8│ &dAleatorio" : "")
+                        + (station.loop ? " &8│ &bRepetir" : ""));
+                npLore.add(TextUtil.progressBar(elapsed, total, 14, "&a"));
+            } else {
+                npLore.add("");
+                npLore.add("&7No hay canciones en esta emisora.");
+            }
+            npLore.add("");
+            npLore.add(listening ? "&e▸ Click &7para apagar la radio" : "&a▸ Click &7para sintonizar en vivo");
+            setItem(4, ItemBuilder.of(listening && station.playing ? Material.JUKEBOX : meta.disc())
+                    .name(meta.color() + "&l♫ " + meta.frequency() + " &8— &f" + meta.displayName())
+                    .lore(npLore)
+                    .glow(listening && station.playing)
+                    .build(), e -> {
+                playClick();
+                manager.toggleRadio(viewer);
+                refresh();
+            });
+        }
+
+        // Slot 20: Emisoras FM
+        setItem(20, ItemBuilder.of(Material.COMPASS)
+                .name("&6&lEmisoras FM")
+                .lore(
+                        "&7Explora el dial y sintoniza",
+                        "&7cualquier emisora en vivo.",
+                        "",
+                        "&7Emisoras disponibles: &f" + manager.getStations().size(),
+                        "",
+                        "&e▸ Click para abrir el dial"
+                ).build(), e -> {
+            playClick();
+            new StationsGui(manager, viewer, 0).open(viewer);
+        });
+
+        // Slot 21: Canciones de la emisora
+        setItem(21, ItemBuilder.of(meta.disc())
+                .name("&e&lCanciones de la Emisora")
+                .lore(
+                        "&7Mira todas las canciones de",
+                        meta.color() + meta.frequency() + " " + meta.displayName() + "&7.",
+                        "",
+                        "&7Canciones: &f" + station.songs.size(),
+                        "&7En cola: &e" + station.queue.size(),
+                        "",
+                        "&e▸ Click para ver y elegir"
+                ).build(), e -> {
+            playClick();
+            new StationSongsGui(manager, viewer, station.name, 0).open(viewer);
+        });
+
+        // Slot 22: Catálogo Global
+        setItem(22, ItemBuilder.of(Material.NETHER_STAR)
+                .name("&b&lCatálogo Global")
+                .lore(
+                        "&7Todas las canciones de todas",
+                        "&7las emisoras en un solo lugar.",
+                        "",
+                        "&7Total: &f" + manager.getAllSongs().size() + " canciones",
+                        "&7Escucha la que quieras al instante.",
+                        "",
+                        "&e▸ Click para explorar"
+                ).glow(true).build(), e -> {
+            playClick();
+            new CatalogGui(manager, viewer, null, 0).open(viewer);
+        });
+
+        // Slot 23: Mis Playlists y Favoritas
+        int plCount = manager.playlists().getPlaylists(viewer.getUniqueId()).size();
+        setItem(23, ItemBuilder.of(Material.BOOK)
+                .name("&d&lMis Playlists y Favoritas")
+                .lore(
+                        "&7Crea tus propias playlists y",
+                        "&7guarda tus canciones favoritas.",
+                        "",
+                        "&7Tus playlists: &f" + plCount,
+                        "",
+                        "&e▸ Click para gestionar"
+                ).build(), e -> {
+            playClick();
+            new PlaylistsGui(manager, viewer).open(viewer);
+        });
+
+        // Slot 24: Panel de Control / DJ
+        setItem(24, ItemBuilder.of(Material.NOTE_BLOCK)
+                .name("&a&lPanel de Control &8/ &6DJ")
+                .lore(
+                        "&7Controles de reproducción,",
+                        "&7votar saltar y modo DJ.",
+                        "",
+                        "&7Modo activo: " + (pp != null ? "&bPersonal" : "&6En Vivo"),
+                        "",
+                        "&e▸ Click para abrir controles"
+                ).build(), e -> {
+            playClick();
+            new ControlsGui(manager, viewer).open(viewer);
+        });
+
+        // Slot 37: Toggle Radio On/Off
+        setItem(37, ItemBuilder.of(Material.INK_SACK, listening ? (short) 10 : (short) 8)
+                .name(listening ? "&a&lRadio: ENCENDIDA" : "&7&lRadio: APAGADA")
+                .lore(
+                        listening ? "&7Estación: " + meta.color() + meta.frequency() : "&7No estás escuchando ahora.",
+                        "",
+                        listening ? "&c▸ Click para apagar" : "&a▸ Click para encender"
+                ).build(), e -> {
+            playClick();
+            manager.toggleRadio(viewer);
+            refresh();
+        });
+
+        // Slot 39: Canciones Seleccionadas (Cola)
+        List<String> queueLore = new ArrayList<>();
+        queueLore.add("&7Próximas canciones elegidas");
+        queueLore.add("&7para sonar en " + meta.color() + meta.frequency() + "&7.");
+        queueLore.add("");
+        List<Song> queued = station.queuedSongs();
+        if (queued.isEmpty()) {
+            queueLore.add("&8La cola está vacía.");
+        } else {
+            int limit = Math.min(3, queued.size());
+            for (int i = 0; i < limit; i++) {
+                queueLore.add("&e" + (i + 1) + ". &f" + TextUtil.truncate(queued.get(i).title(), 28));
+            }
+            if (queued.size() > limit) {
+                queueLore.add("&7... y " + (queued.size() - limit) + " más");
+            }
+        }
+        queueLore.add("");
+        queueLore.add("&e▸ Click para abrir la cola");
+        setItem(39, ItemBuilder.of(Material.HOPPER)
+                .name("&e&lCola Seleccionada &8(&f" + queued.size() + "&8)")
+                .lore(queueLore)
+                .glow(!queued.isEmpty())
+                .build(), e -> {
+            playClick();
+            new QueueGui(manager, viewer, station.name, 0).open(viewer);
+        });
+
+        // Slot 40: Actualizar Resource Pack
+        boolean needsUpdate = manager.hasPackUpdate(viewer.getUniqueId());
+        setItem(40, ItemBuilder.of(needsUpdate ? Material.REDSTONE_TORCH_ON : Material.EMERALD)
+                .name(needsUpdate ? "&e&l¡Actualización de Audio!" : "&a&lPack de Audio al Día")
+                .lore(
+                        needsUpdate ? "&7Hay canciones nuevas disponibles." : "&7Tienes la última versión cargada.",
+                        "&7Tamaño: &f" + RadioManager.formatMb(manager.getPackBytes()) + " / 50.0 MB",
+                        "",
+                        "&e▸ Click para recargar pack"
+                ).glow(needsUpdate).build(), e -> {
+            playSuccess();
+            manager.forceUpdatePack(viewer);
+            refresh();
+        });
+
+        // Slot 41: Info de la Radio
+        String shortHash = manager.getPackHash().isEmpty() ? "none"
+                : manager.getPackHash().substring(0, Math.min(8, manager.getPackHash().length()));
+        setItem(41, ItemBuilder.of(Material.PAPER)
+                .name("&f&lInformación de la Radio")
+                .lore(
+                        "&7Backend: " + (manager.isBackendDown() ? "&cDesconectado" : "&aConectado"),
+                        "&7Oyentes online: &f" + manager.onlineListeners().size(),
+                        "&7Biblioteca: &f" + manager.getAllSongs().size() + " canciones",
+                        "&7Emisoras: &f" + manager.getStations().size(),
+                        "&7Pack: &f" + RadioManager.formatMb(manager.getPackBytes()) + " / 50.0 MB &8(" + shortHash + ")",
+                        "",
+                        "&7Comandos: &e/radio help"
+                ).build(), e -> {
+            playClick();
+            viewer.closeInventory();
+            manager.sendInfo(viewer);
+        });
+
+        // Slot 43: Cerrar
+        setItem(43, ItemBuilder.of(Material.BARRIER)
+                .name("&c&lCerrar")
+                .build(), e -> {
+            playClick();
+            viewer.closeInventory();
+        });
+    }
+}

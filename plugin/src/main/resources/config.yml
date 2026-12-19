@@ -4,3 +4,16 @@ backend-url: "http://127.0.0.1:8790"
 token: ""
 # Address players' games download the pack from. Leave empty to use backend-url.
 public-url: ""
+
+# Fraction of station listeners required to vote-skip the current song (0.0 - 1.0).
+voteskip-ratio: 0.5
+
+# Optional FM metadata overrides per station.
+# Any station not listed here receives automatic frequency, color and disc defaults.
+stations:
+  main:
+    frequency: "98.5 FM"
+    display-name: "Radio Principal"
+    description: "Éxitos y música variada 24/7"
+    color: "&6"
+    disc: "RECORD_3"

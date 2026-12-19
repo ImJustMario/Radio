@@ -35,12 +35,13 @@ final class Radio {
         changed();
     }
 
-    /** Runs a play/pause/stop/next/prev/shuffle/loop command; "play id" plays that song. Answers what it did. */
+    /** Runs a play/pause/stop/next/prev/shuffle/loop/queue/unqueue/clearqueue command; "play id" plays that song. Answers what it did. */
     synchronized String control(String name, String command) {
         long now = now();
         Station s = station(name, now);
         String[] parts = command.trim().split(" ", 2);
-        boolean needsSongs = !parts[0].equals("shuffle") && !parts[0].equals("loop");
+        boolean needsSongs = !parts[0].equals("shuffle") && !parts[0].equals("loop")
+                && !parts[0].equals("clearqueue") && !parts[0].equals("unqueue");
         if (needsSongs && s.song() == null) throw new IllegalArgumentException(name + " has no songs yet");
         String done = switch (parts[0]) {
             case "play" -> {
@@ -77,6 +78,28 @@ final class Radio {
                 s.loop = !s.loop;
                 yield "repeat " + (s.loop ? "on" : "off");
             }
+            case "queue" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    throw new IllegalArgumentException("missing song id");
+                }
+                String songId = parts[1].trim();
+                boolean added = s.enqueue(songId);
+                yield added ? "queued " + songId : "already queued " + songId;
+            }
+            case "unqueue" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    throw new IllegalArgumentException("missing song id");
+                }
+                String songId = parts[1].trim();
+                if (!s.unqueue(songId)) {
+                    throw new IllegalArgumentException("not in queue: " + songId);
+                }
+                yield "unqueued " + songId;
+            }
+            case "clearqueue" -> {
+                s.clearQueue();
+                yield "queue cleared";
+            }
             default -> throw new IllegalArgumentException("unknown command " + parts[0]);
         };
         changed();
@@ -102,13 +125,15 @@ final class Radio {
         return snapshot();
     }
 
-    /** First line "version\tpackHash\tchunkSeconds", then "station\tplaying\tshuffle\tloop\tsongId\tmsIntoSong" each. */
+    /** First line "version\tpackHash\tchunkSeconds", then "station\tplaying\tshuffle\tloop\tsongId\tmsIntoSong\tqueueCsv" each. */
     synchronized String snapshot() {
         long now = now();
         StringBuilder out = new StringBuilder(version + "\t" + hash + "\t" + chunkMs / 1000 + "\n");
         for (Station s : stations.values()) {
+            String queueCsv = s.queue.isEmpty() ? "-" : String.join(",", s.queue);
             out.append(s.name).append('\t').append(s.playing).append('\t').append(s.shuffle).append('\t').append(s.loop)
-                    .append('\t').append(s.song() == null ? "-" : s.song().id()).append('\t').append(s.position(now)).append('\n');
+                    .append('\t').append(s.song() == null ? "-" : s.song().id()).append('\t').append(s.position(now))
+                    .append('\t').append(queueCsv).append('\n');
         }
         return out.toString();
     }

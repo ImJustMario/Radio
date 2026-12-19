@@ -13,9 +13,12 @@ final class Station {
     /** A song is changed this early, so servers have the next one before the last chunk ends. */
     static final long LEAD_MS = 1000;
 
+    static final int MAX_QUEUE_SIZE = 20;
+
     final String name;
     final long chunkMs;
     final List<Song> songs = new ArrayList<>();
+    final List<String> queue = new ArrayList<>();
     int current;
     /** While paused: the chunk playback resumes at. */
     int chunk;
@@ -53,6 +56,36 @@ final class Station {
             chunk = 0;
             startedAt = now;
         }
+        queue.removeIf(id -> songs.stream().noneMatch(s -> s.id().equals(id)));
+    }
+
+    boolean enqueue(String songId) {
+        if (queue.size() >= MAX_QUEUE_SIZE) {
+            throw new IllegalArgumentException("queue is full (max " + MAX_QUEUE_SIZE + ")");
+        }
+        if (songs.stream().noneMatch(s -> s.id().equals(songId))) {
+            throw new IllegalArgumentException("no song " + songId + " on " + name);
+        }
+        if (queue.contains(songId)) {
+            return false;
+        }
+        queue.add(songId);
+        return true;
+    }
+
+    boolean unqueue(String songId) {
+        return queue.remove(songId);
+    }
+
+    String unqueue(int index) {
+        if (index < 0 || index >= queue.size()) {
+            throw new IllegalArgumentException("invalid queue index " + index);
+        }
+        return queue.remove(index);
+    }
+
+    void clearQueue() {
+        queue.clear();
     }
 
     void play(long now) {
@@ -106,6 +139,17 @@ final class Station {
 
     private void pick(int step) {
         if (songs.isEmpty()) return;
+        if (step > 0) {
+            while (!queue.isEmpty()) {
+                String nextId = queue.removeFirst();
+                for (int i = 0; i < songs.size(); i++) {
+                    if (songs.get(i).id().equals(nextId)) {
+                        current = i;
+                        return;
+                    }
+                }
+            }
+        }
         if (shuffle && songs.size() > 1) {
             int next = ThreadLocalRandom.current().nextInt(songs.size() - 1);
             current = next >= current ? next + 1 : next;

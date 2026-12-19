@@ -1,17 +1,15 @@
 name: Radio
-version: 1.0.0
+version: 2.0.0
 main: dev.radio.RadioPlugin
-description: Server-wide radio stations played from a resource pack.
-
-commands:
-  radio:
-    description: Listen to and control the radio.
-    usage: /radio [list|now|info|station [name]|update|play [n]|pause|stop|next|prev|shuffle|loop|download <url|text>|search <text>|remove <n>]
+description: Server-wide FM radio stations, selected queues, personal playlists and live menus.
 
 permissions:
   radio.use:
-    description: Toggle listening, pick a station and see its playlist.
+    description: Open radio menus, listen to stations, personal playlists and vote skip.
+    default: true
+  radio.queue:
+    description: Select and queue songs on live stations.
     default: true
   radio.admin:
-    description: Control playback, create stations and download or remove songs.
+    description: Control live playback, manage queues, create stations and download or remove songs.
     default: op

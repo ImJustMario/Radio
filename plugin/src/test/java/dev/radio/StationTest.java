@@ -2,6 +2,8 @@ package dev.radio;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import dev.radio.model.Song;
+import dev.radio.model.Station;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
