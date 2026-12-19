@@ -23,9 +23,20 @@ public abstract class RadioGui extends FastInv {
     protected final Player viewer;
 
     protected RadioGui(int size, String title, RadioManager manager, Player viewer) {
-        super(size, TextUtil.color(title));
+        super(size, clampTitle(TextUtil.color(title)));
         this.manager = manager;
         this.viewer = viewer;
+    }
+
+    /** Minecraft 1.8.8 rejects inventory titles longer than 32 characters. */
+    private static String clampTitle(String colored) {
+        if (colored == null) return "";
+        if (colored.length() <= 32) return colored;
+        String cut = colored.substring(0, 32);
+        if (cut.endsWith("\u00A7")) {
+            cut = cut.substring(0, 31);
+        }
+        return cut;
     }
 
     /** Re-renders dynamic items; called every second while this GUI is open. */

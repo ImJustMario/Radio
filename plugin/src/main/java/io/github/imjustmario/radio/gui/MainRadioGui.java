@@ -1,6 +1,7 @@
 package io.github.imjustmario.radio.gui;
 
 import io.github.imjustmario.radio.manager.RadioManager;
+import io.github.imjustmario.radio.model.LoadedPack;
 import io.github.imjustmario.radio.model.PersonalPlayer;
 import io.github.imjustmario.radio.model.Song;
 import io.github.imjustmario.radio.model.Station;
@@ -230,32 +231,61 @@ public final class MainRadioGui extends RadioGui {
             new QueueGui(manager, viewer, station.name, 0).open(viewer);
         });
 
-        // Slot 40: Actualizar Resource Pack
+        // Slot 40: Disco / Pack dinámico de audio
+        LoadedPack lp = manager.getLoadedPack(viewer.getUniqueId());
         boolean needsUpdate = manager.hasPackUpdate(viewer.getUniqueId());
-        setItem(40, ItemBuilder.of(needsUpdate ? Material.REDSTONE_TORCH_ON : Material.EMERALD)
-                .name(needsUpdate ? "&e&l¡Actualización de Audio!" : "&a&lPack de Audio al Día")
-                .lore(
-                        needsUpdate ? "&7Hay canciones nuevas disponibles." : "&7Tienes la última versión cargada.",
-                        "&7Tamaño: &f" + RadioManager.formatMb(manager.getPackBytes()) + " / 50.0 MB",
-                        "",
-                        "&e▸ Click para recargar pack"
-                ).glow(needsUpdate).build(), e -> {
+        boolean hasMore = manager.hasMoreSongsOutsidePack(viewer.getUniqueId());
+        int totalSongs = manager.getAllSongs().size();
+        List<String> packLore = new ArrayList<>();
+        if (lp != null) {
+            packLore.add("&7Pack cargado: &f" + RadioManager.formatMb(lp.bytes()) + " / 45.0 MB");
+            packLore.add("&7Canciones en pack: &f" + lp.songIds().size() + "&7/&f" + totalSongs);
+            if (lp.totalVolumes() > 1) {
+                packLore.add("&7Bloque: &e" + (lp.volumeIndex() + 1) + "&7/&e" + lp.totalVolumes());
+            }
+        } else {
+            packLore.add("&7Ningún pack cargado aún.");
+        }
+        packLore.add("&7Biblioteca total: &f" + RadioManager.formatMb(manager.getLibraryBytes()) + " MB");
+        packLore.add("");
+        if (needsUpdate) {
+            packLore.add("&e▸ Click &7para cargar el bloque en vivo");
+        } else if (hasMore) {
+            packLore.add("&e▸ Click izq. &7Cargar otro lote de canciones");
+            packLore.add("&a▸ Click der. &7Sincronizar con emisora en vivo");
+        } else {
+            packLore.add("&e▸ Click &7para recargar pack");
+        }
+        setItem(40, ItemBuilder.of(needsUpdate ? Material.REDSTONE_TORCH_ON
+                        : (hasMore ? Material.RECORD_10 : Material.EMERALD))
+                .name(needsUpdate ? "&e&l¡Nuevas Canciones en Vivo!"
+                        : (hasMore ? "&b&lCambiar Bloque de Música" : "&a&lPack de Audio al Día"))
+                .lore(packLore)
+                .glow(needsUpdate || hasMore)
+                .build(), e -> {
             playSuccess();
-            manager.forceUpdatePack(viewer);
+            if (hasMore && !needsUpdate && e.isLeftClick()) {
+                manager.loadNextPack(viewer);
+            } else {
+                manager.forceUpdatePack(viewer);
+            }
             refresh();
         });
 
         // Slot 41: Info de la Radio
-        String shortHash = manager.getPackHash().isEmpty() ? "none"
-                : manager.getPackHash().substring(0, Math.min(8, manager.getPackHash().length()));
+        String shortHash = lp != null && !lp.hash().isEmpty()
+                ? lp.hash().substring(0, Math.min(8, lp.hash().length()))
+                : (manager.getPackHash().isEmpty() ? "none"
+                    : manager.getPackHash().substring(0, Math.min(8, manager.getPackHash().length())));
         setItem(41, ItemBuilder.of(Material.PAPER)
                 .name("&f&lInformación de la Radio")
                 .lore(
                         "&7Backend: " + (manager.isBackendDown() ? "&cDesconectado" : "&aConectado"),
                         "&7Oyentes online: &f" + manager.onlineListeners().size(),
-                        "&7Biblioteca: &f" + manager.getAllSongs().size() + " canciones",
+                        "&7Biblioteca: &f" + totalSongs + " canciones &8(" + RadioManager.formatMb(manager.getLibraryBytes()) + " MB)",
                         "&7Emisoras: &f" + manager.getStations().size(),
-                        "&7Pack: &f" + RadioManager.formatMb(manager.getPackBytes()) + " / 50.0 MB &8(" + shortHash + ")",
+                        "&7Pack activo: &f" + (lp == null ? "none" : RadioManager.formatMb(lp.bytes()) + " MB")
+                                + " &8(" + shortHash + ")",
                         "",
                         "&7Comandos: &e/radio help"
                 ).build(), e -> {
@@ -263,6 +293,22 @@ public final class MainRadioGui extends RadioGui {
             viewer.closeInventory();
             manager.sendInfo(viewer);
         });
+
+        // Slot 8: Importar de Spotify (admin)
+        if (viewer.hasPermission("radio.admin")) {
+            setItem(8, ItemBuilder.of(Material.RECORD_10)
+                    .name("&a&l♫ Importar de Spotify")
+                    .lore(
+                            "&7Pega un link de playlist,",
+                            "&7álbum o canción de Spotify",
+                            "&7y elige cuáles descargar.",
+                            "",
+                            "&a▸ Click para pegar enlace &8(DJ)"
+                    ).glow(true).build(), e -> {
+                playSuccess();
+                manager.promptSpotifyImport(viewer, station.name);
+            });
+        }
 
         // Slot 43: Cerrar
         setItem(43, ItemBuilder.of(Material.BARRIER)

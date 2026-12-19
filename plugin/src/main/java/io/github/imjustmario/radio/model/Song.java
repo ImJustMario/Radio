@@ -1,7 +1,11 @@
 package io.github.imjustmario.radio.model;
 
 /** A song as the backend lists it. */
-public record Song(String id, String title, String station, int chunks) {
+public record Song(String id, String title, String station, int chunks, long bytes) {
+
+    public Song(String id, String title, String station, int chunks) {
+        this(id, title, station, chunks, 0L);
+    }
 
     public String key(int chunk) {
         return "radio:" + id + "." + chunk;

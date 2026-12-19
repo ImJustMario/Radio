@@ -89,7 +89,8 @@ Command aliases: `/radio`, `/fm`, `/musica`, `/music` (powered by Aikar's ACF wi
 | `/radio list` | Show the current station's songs (clickable to queue) | `radio.use` |
 | `/radio now` (`np`) | Show the currently playing track and progress bar | `radio.use` |
 | `/radio info` | Show backend status, listeners, queue, library count, and pack size | `radio.use` |
-| `/radio update` | Reload the latest resource pack | `radio.use` |
+| `/radio update` (`loadpack`) | Load the current live block/pack | `radio.use` |
+| `/radio nextpack` (`more` / `mas` / `disco`) | Load another block/pack of songs (≤ 45 MB) | `radio.use` |
 | `/radio voteskip` (`vs` / `skip`) | Vote to skip the current live track (or skip in Personal Mode) | `radio.use` |
 | `/radio live` | Return from Personal Mode to the live FM station | `radio.use` |
 | `/radio queue [n]` | View the selected live queue or queue song `#n` | `radio.queue` (default: `true`) |
@@ -104,9 +105,10 @@ Command aliases: `/radio`, `/fm`, `/musica`, `/music` (powered by Aikar's ACF wi
 | `/radio search <text>` | Search YouTube and click to download | `radio.admin` |
 | `/radio download <url\|text>` | Download a track to the current station | `radio.admin` |
 | `/radio remove <n>` | Remove song `#n` from the station | `radio.admin` |
+| `/radio spotify [url] [station]` (`sp` / `import`) | Import songs from a Spotify playlist, album, or track | `radio.admin` |
 | `/radio reload` | Reload `config.yml` and `playlists.yml` | `radio.admin` |
 
-> **Note:** Minecraft 1.8 clients reject server resource packs larger than 50 MB. At default `quality=1`, ~35–40 songs fit comfortably under that limit. Admins receive an in-game warning on `/radio download` when approaching or exceeding 50 MB, and `/radio info` always displays the current pack size.
+> **Note:** Minecraft 1.8 clients reject individual server resource packs larger than 50 MB. Libraries can grow beyond 50 MB freely — the backend automatically serves **hybrid dynamic packs capped at 45 MB**: live FM stations split into cached volumes (with clickable chat prompts to load more music), while personal playlists and on-demand selections generate cached custom packs on the fly when needed.
 
 ## License
 

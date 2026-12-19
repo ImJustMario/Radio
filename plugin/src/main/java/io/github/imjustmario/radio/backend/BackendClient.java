@@ -7,6 +7,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -99,9 +100,59 @@ public final class BackendClient {
     }
 
     public void download(String station, String input, Consumer<String> ok, Consumer<String> failed) {
-        HttpRequest req = request("/download?station=" + encode(station))
+        download(station, input, true, null, ok, failed);
+    }
+
+    public void download(String station, String input, boolean rebuild, String titleOverride,
+                         Consumer<String> ok, Consumer<String> failed) {
+        StringBuilder path = new StringBuilder("/download?station=").append(encode(station))
+                .append("&rebuild=").append(rebuild);
+        if (titleOverride != null && !titleOverride.isBlank()) {
+            path.append("&title=").append(encode(titleOverride));
+        }
+        HttpRequest req = request(path.toString())
                 .timeout(Duration.ofMinutes(15))
                 .POST(HttpRequest.BodyPublishers.ofString(input))
+                .build();
+        call(req, ok, failed);
+    }
+
+    public void rebuildPack(Consumer<String> ok, Consumer<String> failed) {
+        HttpRequest req = request("/rebuild")
+                .timeout(Duration.ofMinutes(5))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        call(req, ok, failed);
+    }
+
+    public void fetchSpotify(String url, Consumer<String> ok, Consumer<String> failed) {
+        HttpRequest req = request("/spotify?url=" + encode(url))
+                .timeout(Duration.ofSeconds(30))
+                .build();
+        call(req, ok, failed);
+    }
+
+    public void requestStationPack(String station, Integer volume, String aroundSongId,
+                                   Consumer<String> ok, Consumer<String> failed) {
+        StringBuilder path = new StringBuilder("/pack?station=").append(encode(station));
+        if (volume != null) {
+            path.append("&volume=").append(volume);
+        }
+        if (aroundSongId != null && !aroundSongId.isBlank() && !aroundSongId.equals("-")) {
+            path.append("&around=").append(encode(aroundSongId));
+        }
+        HttpRequest req = request(path.toString())
+                .timeout(Duration.ofMinutes(2))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        call(req, ok, failed);
+    }
+
+    public void requestCustomPack(List<String> songIds, Consumer<String> ok, Consumer<String> failed) {
+        String csv = String.join(",", songIds);
+        HttpRequest req = request("/pack?mode=custom")
+                .timeout(Duration.ofMinutes(2))
+                .POST(HttpRequest.BodyPublishers.ofString(csv))
                 .build();
         call(req, ok, failed);
     }

@@ -2,9 +2,13 @@ package io.github.imjustmario.radio.manager;
 
 import io.github.imjustmario.radio.backend.BackendClient;
 import io.github.imjustmario.radio.gui.RadioGui;
+import io.github.imjustmario.radio.gui.SpotifyImportGui;
+import io.github.imjustmario.radio.model.LoadedPack;
 import io.github.imjustmario.radio.model.PersonalPlayer;
 import io.github.imjustmario.radio.model.Playlist;
 import io.github.imjustmario.radio.model.Song;
+import io.github.imjustmario.radio.model.SpotifyPlaylist;
+import io.github.imjustmario.radio.model.SpotifyPlaylist.SpotifyTrack;
 import io.github.imjustmario.radio.model.Station;
 import io.github.imjustmario.radio.model.StationMeta;
 import io.github.imjustmario.radio.util.TextUtil;
@@ -20,6 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import net.md_5.bungee.api.chat.ClickEvent;
 import net.md_5.bungee.api.chat.ComponentBuilder;
 import net.md_5.bungee.api.chat.HoverEvent;
@@ -30,7 +35,9 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.InventoryHolder;
@@ -57,19 +64,34 @@ public final class RadioManager implements Listener {
     private final Map<UUID, String> listening = new HashMap<>();
     /** Players currently listening on-demand (personal song/playlist mode). */
     private final Map<UUID, PersonalPlayer> personalPlayers = new HashMap<>();
-    /** Pack hash each player was last sent this session. */
-    private final Map<UUID, String> sentPack = new HashMap<>();
+    /** Dynamic <= 45 MB pack each player currently has loaded. */
+    private final Map<UUID, LoadedPack> loadedPacks = new HashMap<>();
+    /** Number of live songs heard on the player's currently loaded pack. */
+    private final Map<UUID, Integer> songsHeardOnPack = new HashMap<>();
+    /** Last missing song ID we already prompted this player about (avoids spamming every chunk). */
+    private final Map<UUID, String> promptedMissingSong = new HashMap<>();
+    /** Prevents duplicate concurrent /pack requests for the same player. */
+    private final Set<UUID> packRequestsInFlight = new HashSet<>();
     /** Vote-skip voters per station, cleared whenever the station's song changes. */
     private final Map<String, Set<UUID>> voteSkips = new HashMap<>();
     /** Monotonic timestamp (System.nanoTime()) when each player's currently sounding chunk finishes. */
     private final Map<UUID, Long> audioBusyUntil = new HashMap<>();
     /** Audio stream identifier that last sent a chunk to each player ("station:<name>" or "personal:<streamId>"). */
     private final Map<UUID, String> lastAudioSource = new HashMap<>();
+    /** Pending chat prompts waiting for a Spotify URL from an admin. */
+    private final Map<UUID, SpotifyPrompt> spotifyPrompts = new ConcurrentHashMap<>();
+    /** Admins currently running a sequential Spotify batch import. */
+    private final Set<UUID> activeImports = ConcurrentHashMap.newKeySet();
+
+    private record SpotifyPrompt(long expiresAt, String targetStation) {
+    }
 
     private String publicUrl;
     private double voteSkipRatio;
+    private int moreMusicPromptSongs = 3;
     private String packHash = "";
     private long packBytes;
+    private long libraryBytes;
     private long chunkNanos = Duration.ofSeconds(5).toNanos();
     private long stateVersion;
     private boolean backendDown;
@@ -87,6 +109,7 @@ public final class RadioManager implements Listener {
         String configured = plugin.getConfig().getString("public-url", "").replaceAll("/+$", "");
         this.publicUrl = configured.isEmpty() ? backendUrl : configured;
         this.voteSkipRatio = Math.max(0.1, Math.min(1.0, plugin.getConfig().getDouble("voteskip-ratio", 0.5)));
+        this.moreMusicPromptSongs = Math.max(0, plugin.getConfig().getInt("more-music-prompt-songs", 3));
         String token = plugin.getConfig().getString("token", "");
         backend.updateConfig(backendUrl, token);
         metaCache.clear();
@@ -102,7 +125,10 @@ public final class RadioManager implements Listener {
     public void shutdown() {
         listening.clear();
         personalPlayers.clear();
-        sentPack.clear();
+        loadedPacks.clear();
+        songsHeardOnPack.clear();
+        promptedMissingSong.clear();
+        packRequestsInFlight.clear();
         voteSkips.clear();
         audioBusyUntil.clear();
         lastAudioSource.clear();
@@ -178,8 +204,33 @@ public final class RadioManager implements Listener {
         return (int) Math.max(1L, chunkNanos / 1_000_000_000L);
     }
 
+    public long getLibraryBytes() {
+        return libraryBytes > 0 ? libraryBytes : packBytes;
+    }
+
+    public LoadedPack getLoadedPack(UUID uuid) {
+        return loadedPacks.get(uuid);
+    }
+
+    public boolean hasMoreSongsOutsidePack(UUID uuid) {
+        LoadedPack lp = loadedPacks.get(uuid);
+        int total = getAllSongs().size();
+        return lp != null && total > 0 && lp.songIds().size() < total;
+    }
+
     public boolean hasPackUpdate(UUID uuid) {
-        return !packHash.isEmpty() && !packHash.equals(sentPack.get(uuid));
+        if (packHash.isEmpty()) return false;
+        LoadedPack lp = loadedPacks.get(uuid);
+        if (lp == null) return true;
+        if (getLibraryBytes() <= WARN_PACK_BYTES) {
+            return !packHash.equals(lp.hash());
+        }
+        String stName = listening.get(uuid);
+        Station s = stName == null ? null : stations.get(stName);
+        if (s != null && s.song() != null && !isInPersonalMode(uuid)) {
+            return !lp.contains(s.song().id());
+        }
+        return false;
     }
 
     public List<Song> getAllSongs() {
@@ -281,10 +332,18 @@ public final class RadioManager implements Listener {
         Map<String, List<Song>> byStation = new LinkedHashMap<>();
         byStation.put(MAIN, new ArrayList<>());
         for (String line : lines.subList(1, lines.size())) {
-            String[] parts = line.split("\t", 4);
-            if (parts.length == 4) {
+            String[] parts = line.split("\t", 5);
+            if (parts.length >= 4) {
+                long sb = 0L;
+                if (parts.length == 5) {
+                    try {
+                        sb = Long.parseLong(parts[4].trim());
+                    } catch (NumberFormatException ignored) {
+                        sb = 0L;
+                    }
+                }
                 byStation.computeIfAbsent(parts[2], k -> new ArrayList<>())
-                        .add(new Song(parts[0], parts[3], parts[2], Integer.parseInt(parts[1])));
+                        .add(new Song(parts[0], parts[3], parts[2], Integer.parseInt(parts[1]), sb));
             }
         }
         for (String name : listening.values()) byStation.putIfAbsent(name, new ArrayList<>());
@@ -297,8 +356,10 @@ public final class RadioManager implements Listener {
         chunkNanos = Duration.ofSeconds(Long.parseLong(header[1])).toNanos();
         if (header.length >= 3) {
             try {
-                packBytes = Long.parseLong(header[2]);
+                libraryBytes = Long.parseLong(header[2]);
+                packBytes = libraryBytes;
             } catch (NumberFormatException ignored) {
+                libraryBytes = 0;
                 packBytes = 0;
             }
         }
@@ -374,8 +435,20 @@ public final class RadioManager implements Listener {
             String key = song.key(chunk);
             StationMeta meta = chunk == 0 ? getStationMeta(s.name) : null;
             for (Player p : liveListenersOf(s.name)) {
-                if (!canPlayChunk(p.getUniqueId(), source, now)) continue;
-                if (chunk == 0) sendNowPlaying(p, meta, song);
+                UUID pid = p.getUniqueId();
+                LoadedPack lp = loadedPacks.get(pid);
+                if (lp != null && !lp.contains(song.id())) {
+                    if (!song.id().equals(promptedMissingSong.get(pid))) {
+                        promptedMissingSong.put(pid, song.id());
+                        offerLoadMissingSong(p, getStationMeta(s.name), song);
+                    }
+                    continue;
+                }
+                if (!canPlayChunk(pid, source, now)) continue;
+                if (chunk == 0) {
+                    sendNowPlaying(p, meta, song);
+                    onSongHeardOnPack(p, lp);
+                }
                 playAudioChunk(p, source, key, now);
             }
         }
@@ -442,10 +515,11 @@ public final class RadioManager implements Listener {
         String previousStation = listening.get(p.getUniqueId());
         boolean wasPersonal = personalPlayers.remove(p.getUniqueId()) != null;
         listening.put(p.getUniqueId(), station);
-        stations.computeIfAbsent(station, Station::new);
+        Station st = stations.computeIfAbsent(station, Station::new);
         backend.saveListener(p.getUniqueId(), station, error ->
                 plugin.getLogger().warning("Could not save " + p.getName() + "'s station: " + error));
-        sendPack(p);
+        String aroundId = st.song() != null ? st.song().id() : null;
+        loadStationPack(p, station, null, aroundId, null);
         boolean switched = wasPersonal || (previousStation != null && !previousStation.equals(station));
         if (switched && audioBusyUntil.getOrDefault(p.getUniqueId(), 0L) > System.nanoTime()) {
             p.sendMessage(TextUtil.color("&8(el audio cambiará al terminar el fragmento actual)"));
@@ -457,17 +531,68 @@ public final class RadioManager implements Listener {
             p.sendMessage(TextUtil.color("&cNo hay canciones para reproducir."));
             return;
         }
-        sendPack(p);
+        int safeStart = Math.max(0, Math.min(startIndex, tracks.size() - 1));
+        Song first = tracks.get(safeStart);
+        UUID id = p.getUniqueId();
+        LoadedPack current = loadedPacks.get(id);
+        boolean libraryFitsSinglePack = getLibraryBytes() <= WARN_PACK_BYTES;
+        boolean allLoaded = current != null && tracks.stream().allMatch(t -> current.contains(t.id()));
+        boolean firstLoaded = current != null && current.contains(first.id());
+
+        if (firstLoaded && (allLoaded || libraryFitsSinglePack)) {
+            beginPersonalPlayback(p, label, tracks, safeStart, false);
+            return;
+        }
+
+        if (!packRequestsInFlight.add(id)) {
+            p.sendMessage(TextUtil.color("&eYa se está preparando un pack de audio para ti..."));
+            return;
+        }
+        List<String> orderedIds = new ArrayList<>(tracks.size());
+        for (int i = 0; i < tracks.size(); i++) {
+            orderedIds.add(tracks.get((safeStart + i) % tracks.size()).id());
+        }
+        p.sendMessage(TextUtil.color("&b♫ Preparando pack personalizado para &f" + label + "&7..."));
+        backend.requestCustomPack(orderedIds, body -> {
+            packRequestsInFlight.remove(id);
+            if (!p.isOnline()) return;
+            LoadedPack pack = LoadedPack.parse(body, label);
+            boolean reloaded = sendPack(p, pack);
+            List<Song> playable = new ArrayList<>();
+            playable.add(first);
+            for (Song s : tracks) {
+                if (!s.id().equals(first.id()) && pack.contains(s.id())) {
+                    playable.add(s);
+                }
+            }
+            if (reloaded) {
+                p.sendMessage(TextUtil.color("&b✔ Pack listo &8(&f" + formatMb(pack.bytes()) + " MB, "
+                        + playable.size() + " canciones&8). ¡Cargando audio!"));
+            }
+            beginPersonalPlayback(p, label, playable, 0, reloaded);
+        }, error -> {
+            packRequestsInFlight.remove(id);
+            if (p.isOnline()) {
+                p.sendMessage(TextUtil.color("&cNo se pudo preparar el pack personalizado: " + error));
+            }
+        });
+    }
+
+    private void beginPersonalPlayback(Player p, String label, List<Song> tracks, int startIndex, boolean reloadedPack) {
         boolean wasPersonal = personalPlayers.containsKey(p.getUniqueId());
         long now = System.nanoTime();
         long startAt = readyAt(p.getUniqueId(), now);
+        if (reloadedPack) {
+            // Give the 1.8.8 client a brief moment to finish applying the newly sent resource pack.
+            startAt = Math.max(startAt, now + 2_500_000_000L);
+        }
         PersonalPlayer pp = new PersonalPlayer(label, tracks, startIndex, startAt);
         personalPlayers.put(p.getUniqueId(), pp);
         Song song = pp.currentSong();
         if (startAt > now) {
             int waitSec = Math.max(1, (int) Math.ceil((startAt - now) / 1_000_000_000.0));
             p.sendMessage(TextUtil.color("&e⏳ Preparando &f" + (song == null ? "" : song.title())
-                    + " &8(empieza en ~" + waitSec + "s al terminar el fragmento actual)..."));
+                    + " &8(empieza en ~" + waitSec + "s)..."));
         } else if (!wasPersonal) {
             p.sendMessage(TextUtil.color("&7Modo Personal &8(&3" + label + "&8) — usa &e/radio live &7para volver en vivo."));
         }
@@ -521,8 +646,9 @@ public final class RadioManager implements Listener {
         stations.computeIfAbsent(target, Station::new);
         backend.saveListener(p.getUniqueId(), target, error ->
                 plugin.getLogger().warning("Could not save " + p.getName() + "'s station: " + error));
-        sendPack(p);
         Station s = stations.get(target);
+        String aroundId = s != null && s.song() != null ? s.song().id() : null;
+        loadStationPack(p, target, null, aroundId, null);
         StationMeta meta = getStationMeta(target);
         p.sendMessage(TextUtil.color("&a✔ De vuelta en vivo: " + meta.color() + meta.frequency() + " " + meta.displayName()
                 + (waiting ? " &8(el audio cambiará al terminar el fragmento actual)" : "")));
@@ -597,12 +723,162 @@ public final class RadioManager implements Listener {
     }
 
     public void download(CommandSender who, String station, String input) {
+        if (SpotifyPlaylist.isSpotifyUrl(input) && who instanceof Player p) {
+            openSpotifyImporter(p, input, station);
+            return;
+        }
         who.sendMessage(TextUtil.color("&7Descargando &f" + input + " &7en &e" + station + "&7..."));
         backend.download(station, input, body -> {
             String[] parts = body.trim().split("\t", 4);
             who.sendMessage(TextUtil.color("&a✔ Añadida &f" + (parts.length == 4 ? parts[3] : body) + " &aa &e" + station + "&a."));
             refresh(() -> warnPackSize(who));
         }, error -> who.sendMessage(TextUtil.color("&cDescarga fallida: " + error)));
+    }
+
+    public void promptSpotifyImport(Player player, String defaultStation) {
+        spotifyPrompts.put(player.getUniqueId(),
+                new SpotifyPrompt(System.currentTimeMillis() + 30_000L, defaultStation));
+        player.closeInventory();
+        player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+        player.sendMessage(TextUtil.color("&a&l♫ Importar desde Spotify"));
+        player.sendMessage(TextUtil.color("&7Pega en el chat el link de una &eplaylist&7, &eálbum &7o &ecanción &7de Spotify."));
+        player.sendMessage(TextUtil.color("&7Escribe &ccancelar &7para salir. &8(30s)"));
+        player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+        player.playSound(player.getLocation(), Sound.ORB_PICKUP, 1f, 1.2f);
+    }
+
+    public void openSpotifyImporter(Player player, String url, String targetStation) {
+        if (!SpotifyPlaylist.isSpotifyUrl(url)) {
+            player.sendMessage(TextUtil.color("&cEse enlace no parece ser de Spotify. Usa un link de playlist, álbum o canción."));
+            return;
+        }
+        String station = (targetStation == null || !targetStation.matches(STATION_PATTERN)) ? MAIN : targetStation;
+        player.sendMessage(TextUtil.color("&a♫ &7Cargando canciones de Spotify..."));
+        backend.fetchSpotify(url, body -> {
+            if (!player.isOnline()) return;
+            SpotifyPlaylist playlist = SpotifyPlaylist.parse(body);
+            if (playlist.tracks().isEmpty()) {
+                player.sendMessage(TextUtil.color("&cNo se encontraron canciones (la playlist puede ser privada o estar vacía)."));
+                return;
+            }
+            player.playSound(player.getLocation(), Sound.NOTE_PLING, 0.9f, 1.4f);
+            new SpotifyImportGui(this, player, playlist, station).open(player);
+        }, error -> {
+            if (player.isOnline()) {
+                player.sendMessage(TextUtil.color("&cNo se pudo cargar Spotify: &f" + error));
+            }
+        });
+    }
+
+    public void importSpotifyTracks(Player player, String stationName, String playlistNameOrNull,
+                                    List<SpotifyTrack> selected) {
+        if (selected == null || selected.isEmpty()) {
+            player.sendMessage(TextUtil.color("&cNo seleccionaste ninguna canción."));
+            return;
+        }
+        if (!activeImports.add(player.getUniqueId())) {
+            player.sendMessage(TextUtil.color("&eYa tienes una importación de Spotify en curso."));
+            return;
+        }
+        stations.computeIfAbsent(stationName, Station::new);
+        String finalPlaylistName = null;
+        if (playlistNameOrNull != null && !playlistNameOrNull.isBlank()) {
+            String clean = PlaylistManager.sanitizeName(playlistNameOrNull);
+            if (!clean.isEmpty()) {
+                Playlist existing = playlists.getPlaylist(player.getUniqueId(), clean);
+                if (existing == null) {
+                    if (playlists.createPlaylist(player.getUniqueId(), clean)) {
+                        finalPlaylistName = clean;
+                    }
+                } else {
+                    finalPlaylistName = existing.name();
+                }
+            }
+        }
+        player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+        player.sendMessage(TextUtil.color("&a&l♫ Importación de Spotify iniciada"));
+        player.sendMessage(TextUtil.color("&7Canciones: &f" + selected.size() + " &8│ &7Emisora: &e" + stationName
+                + (finalPlaylistName != null ? " &8│ &7Playlist: &d" + finalPlaylistName : "")));
+        player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+
+        downloadNextSpotifyTrack(player, stationName, finalPlaylistName, selected, 0, 0, 0);
+    }
+
+    private void downloadNextSpotifyTrack(Player player, String stationName, String playlistName,
+                                          List<SpotifyTrack> tracks, int index, int succeeded, int failed) {
+        if (index >= tracks.size()) {
+            finishSpotifyImport(player, stationName, playlistName, succeeded, failed, tracks.size());
+            return;
+        }
+        SpotifyTrack track = tracks.get(index);
+        int num = index + 1;
+        int total = tracks.size();
+        if (player.isOnline()) {
+            player.sendMessage(TextUtil.color("&a[Spotify] &7(&f" + num + "&7/&f" + total + "&7) Descargando: &f"
+                    + track.displayTitle() + "&7..."));
+        }
+        backend.download(stationName, track.searchQuery(), false, track.displayTitle(), body -> {
+            String[] parts = body.trim().split("\t", 4);
+            String songId = parts.length >= 1 ? parts[0].trim() : "";
+            String title = parts.length == 4 ? parts[3] : track.displayTitle();
+            if (playlistName != null && !songId.isEmpty()) {
+                playlists.addSong(player.getUniqueId(), playlistName, songId);
+            }
+            if (player.isOnline()) {
+                player.sendMessage(TextUtil.color("&a[Spotify] ✔ &7(&f" + num + "&7/&f" + total + "&7) Añadida: &f" + title));
+            }
+            downloadNextSpotifyTrack(player, stationName, playlistName, tracks, index + 1, succeeded + 1, failed);
+        }, error -> {
+            if (player.isOnline()) {
+                player.sendMessage(TextUtil.color("&c[Spotify] ✖ &7(&f" + num + "&7/&f" + total + "&7) Falló &f"
+                        + track.displayTitle() + "&7: " + error));
+            }
+            downloadNextSpotifyTrack(player, stationName, playlistName, tracks, index + 1, succeeded, failed + 1);
+        });
+    }
+
+    private void finishSpotifyImport(Player player, String stationName, String playlistName,
+                                     int succeeded, int failed, int total) {
+        if (succeeded == 0) {
+            activeImports.remove(player.getUniqueId());
+            if (player.isOnline()) {
+                player.sendMessage(TextUtil.color("&c[Spotify] No se pudo descargar ninguna canción (" + failed + "/" + total + " fallaron)."));
+            }
+            return;
+        }
+        if (player.isOnline()) {
+            player.sendMessage(TextUtil.color("&a[Spotify] &7Empaquetando pack de audio..."));
+        }
+        backend.rebuildPack(ok -> refresh(() -> {
+            activeImports.remove(player.getUniqueId());
+            if (!player.isOnline()) return;
+            player.playSound(player.getLocation(), Sound.LEVEL_UP, 0.9f, 1.2f);
+            player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+            player.sendMessage(TextUtil.color("&a&l✔ ¡Importación de Spotify completada!"));
+            player.sendMessage(TextUtil.color("&7Descargadas: &a" + succeeded + "&7/&f" + total
+                    + (failed > 0 ? " &8(&c" + failed + " fallidas&8)" : "")
+                    + " &8│ &7Emisora: &e" + stationName));
+            warnPackSize(player);
+
+            TextComponent tuneBtn = new TextComponent(TextUtil.color("&a&l[Abrir Emisora] "));
+            tuneBtn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio station " + stationName));
+            tuneBtn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                    new ComponentBuilder(TextUtil.color("&7Sintoniza " + stationName)).create()));
+            if (playlistName != null) {
+                TextComponent plBtn = new TextComponent(TextUtil.color("&d&l[Escuchar Playlist]"));
+                plBtn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio playlist play " + playlistName));
+                plBtn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                        new ComponentBuilder(TextUtil.color("&7Reproduce tu playlist " + playlistName)).create()));
+                tuneBtn.addExtra(plBtn);
+            }
+            player.spigot().sendMessage(tuneBtn);
+            player.sendMessage(TextUtil.color("&8&m--------------------------------"));
+        }), err -> {
+            activeImports.remove(player.getUniqueId());
+            if (player.isOnline()) {
+                player.sendMessage(TextUtil.color("&c[Spotify] Las canciones se descargaron pero falló al empaquetar: " + err));
+            }
+        });
     }
 
     public void removeSong(CommandSender who, Song song) {
@@ -638,12 +914,11 @@ public final class RadioManager implements Listener {
     }
 
     public void warnPackSize(CommandSender who) {
-        if (packBytes > MAX_PACK_BYTES) {
-            who.sendMessage(TextUtil.color("&c⚠ Aviso: radio.zip pesa &f" + formatMb(packBytes)
-                    + " / 50.0 MB &c— los clientes 1.8 lo rechazarán. Elimina canciones."));
-        } else if (packBytes >= WARN_PACK_BYTES) {
-            who.sendMessage(TextUtil.color("&e⚠ radio.zip pesa &f" + formatMb(packBytes)
-                    + " / 50.0 MB &e(cerca del límite de 1.8)."));
+        long lib = getLibraryBytes();
+        if (lib > WARN_PACK_BYTES) {
+            int estPacks = (int) Math.max(2, Math.ceil((double) lib / WARN_PACK_BYTES));
+            who.sendMessage(TextUtil.color("&aℹ Biblioteca total: &f" + formatMb(lib)
+                    + " MB &8— dividida automáticamente en ~" + estPacks + " packs dinámicos (≤ 45 MB cada uno)."));
         }
     }
 
@@ -664,10 +939,18 @@ public final class RadioManager implements Listener {
                     ? "&bModo Personal (" + personalPlayers.get(p.getUniqueId()).label + ")"
                     : listening.getOrDefault(p.getUniqueId(), "apagada (viendo " + MAIN + ")"))
                 : s.name;
-        ChatColor packColor = packBytes > MAX_PACK_BYTES ? ChatColor.RED
-                : packBytes >= WARN_PACK_BYTES ? ChatColor.YELLOW : ChatColor.GREEN;
-        String packLimitNote = packBytes > MAX_PACK_BYTES ? " (¡supera 50 MB!)" : "";
-        String shortHash = packHash.isEmpty() ? "none" : packHash.substring(0, Math.min(8, packHash.length()));
+        long lib = getLibraryBytes();
+        LoadedPack lp = sender instanceof Player p ? loadedPacks.get(p.getUniqueId()) : null;
+        String packLine;
+        if (lp != null) {
+            String shortHash = lp.hash().isEmpty() ? "none" : lp.hash().substring(0, Math.min(8, lp.hash().length()));
+            String volNote = lp.totalVolumes() > 1
+                    ? " &8[Bloque " + (lp.volumeIndex() + 1) + "/" + lp.totalVolumes() + "]"
+                    : "";
+            packLine = "&a" + formatMb(lp.bytes()) + " / 45.0 MB &8(" + lp.songIds().size() + " canciones, " + shortHash + ")" + volNote;
+        } else {
+            packLine = "&7ninguno cargado";
+        }
 
         sender.sendMessage(TextUtil.color("&8&m--------------------------------"));
         sender.sendMessage(TextUtil.color("&6&l♫ Radio FM &7— Información"));
@@ -677,36 +960,160 @@ public final class RadioManager implements Listener {
         sender.sendMessage(TextUtil.color("  &7Sonando: &f" + (song == null ? "nada"
                 : song.title() + (s.playing ? "" : " &c(pausada)"))));
         sender.sendMessage(TextUtil.color("  &7Cola en emisora: &e" + s.queue.size() + " canciones"));
-        sender.sendMessage(TextUtil.color("  &7Biblioteca: &f" + totalSongs + " canciones &7en &f" + stations.size() + " emisoras"));
-        sender.sendMessage(TextUtil.color("  &7Pack: " + packColor + formatMb(packBytes) + " / 50.0 MB" + packLimitNote
-                + " &8(" + shortHash + ")"));
+        sender.sendMessage(TextUtil.color("  &7Biblioteca total: &f" + totalSongs + " canciones &8(" + formatMb(lib)
+                + " MB en " + stations.size() + " emisoras)"));
+        sender.sendMessage(TextUtil.color("  &7Pack cargado: " + packLine));
         sender.sendMessage(TextUtil.color("&8&m--------------------------------"));
     }
 
-    // ---- resource pack ----
+    // ---- dynamic resource packs ----
 
-    public void sendPack(Player p) {
-        if (packHash.isEmpty() || packHash.equals(sentPack.put(p.getUniqueId(), packHash))) return;
-        String url = publicUrl + "/radio.zip?v=" + packHash;
+    /** Sends a specific <= 45 MB pack to a player; returns true if a reload was actually pushed. */
+    public boolean sendPack(Player p, LoadedPack pack) {
+        if (pack == null || pack.hash().isEmpty()) return false;
+        UUID id = p.getUniqueId();
+        LoadedPack prev = loadedPacks.get(id);
+        loadedPacks.put(id, pack);
+        if (prev != null && pack.hash().equals(prev.hash())) {
+            return false;
+        }
+        songsHeardOnPack.put(id, 0);
+        promptedMissingSong.remove(id);
+        String url = publicUrl + "/pack/" + pack.hash() + ".zip";
         try {
             Object handle = p.getClass().getMethod("getHandle").invoke(p);
-            handle.getClass().getMethod("setResourcePack", String.class, String.class).invoke(handle, url, packHash);
+            handle.getClass().getMethod("setResourcePack", String.class, String.class).invoke(handle, url, pack.hash());
         } catch (ReflectiveOperationException e) {
             p.setResourcePack(url);
         }
+        return true;
+    }
+
+    public void loadStationPack(Player p, String station, Integer volume, String aroundSongId, Runnable onReady) {
+        UUID id = p.getUniqueId();
+        if (!packRequestsInFlight.add(id)) return;
+        backend.requestStationPack(station, volume, aroundSongId, body -> {
+            packRequestsInFlight.remove(id);
+            if (!p.isOnline()) return;
+            StationMeta meta = getStationMeta(station);
+            LoadedPack pack = LoadedPack.parse(body, meta.displayName());
+            sendPack(p, pack);
+            if (onReady != null) onReady.run();
+        }, error -> {
+            packRequestsInFlight.remove(id);
+            if (p.isOnline()) {
+                plugin.getLogger().warning("Could not load pack for " + p.getName() + ": " + error);
+            }
+        });
+    }
+
+    public void loadNextPack(Player p) {
+        UUID id = p.getUniqueId();
+        LoadedPack current = loadedPacks.get(id);
+        List<Song> allSongs = getAllSongs();
+        if (allSongs.isEmpty()) {
+            p.sendMessage(TextUtil.color("&cNo hay canciones en el servidor."));
+            return;
+        }
+        if (current != null && current.songIds().size() >= allSongs.size()) {
+            p.sendMessage(TextUtil.color("&7Ya tienes todas las canciones cargadas en tu pack actual &8(&f" + allSongs.size() + "&8)&7."));
+            return;
+        }
+        Station s = stationOf(p);
+        if (current != null && current.totalVolumes() > 1) {
+            int nextVol = (current.volumeIndex() + 1) % current.totalVolumes();
+            p.sendMessage(TextUtil.color("&a♫ Cargando bloque &f" + (nextVol + 1) + "&7/&f" + current.totalVolumes()
+                    + " &7de &e" + s.name + "&7..."));
+            if (!packRequestsInFlight.add(id)) return;
+            backend.requestStationPack(s.name, nextVol, null, body -> {
+                packRequestsInFlight.remove(id);
+                if (!p.isOnline()) return;
+                LoadedPack pack = LoadedPack.parse(body, s.name + " Vol." + (nextVol + 1));
+                boolean reloaded = sendPack(p, pack);
+                List<Song> volSongs = s.songs.stream().filter(song -> pack.contains(song.id())).toList();
+                Song liveSong = s.song();
+                if (liveSong != null && pack.contains(liveSong.id())) {
+                    personalPlayers.remove(id);
+                    p.sendMessage(TextUtil.color("&a✔ Bloque " + (pack.volumeIndex() + 1) + "/" + pack.totalVolumes()
+                            + " cargado &8(" + formatMb(pack.bytes()) + " MB, " + pack.songIds().size() + " canciones)&a."));
+                } else if (!volSongs.isEmpty()) {
+                    beginPersonalPlayback(p, "Bloque " + (pack.volumeIndex() + 1) + "/" + pack.totalVolumes(),
+                            volSongs, 0, reloaded);
+                    p.sendMessage(TextUtil.color("&a✔ Bloque " + (pack.volumeIndex() + 1) + "/" + pack.totalVolumes()
+                            + " cargado &8(" + formatMb(pack.bytes()) + " MB, " + volSongs.size() + " canciones)&7 — usa &e/radio live &7para volver en vivo."));
+                }
+            }, error -> {
+                packRequestsInFlight.remove(id);
+                if (p.isOnline()) p.sendMessage(TextUtil.color("&cError al cargar más música: " + error));
+            });
+            return;
+        }
+        // Current station fits in 1 volume, so discover songs from other stations via a custom pack!
+        List<Song> fresh = allSongs.stream()
+                .filter(song -> current == null || !current.contains(song.id()))
+                .toList();
+        if (fresh.isEmpty()) {
+            p.sendMessage(TextUtil.color("&7Ya tienes todas las canciones cargadas."));
+            return;
+        }
+        startPersonal(p, "Descubrir más música", fresh, 0);
     }
 
     public void forceUpdatePack(Player p) {
         refresh(() -> {
             if (!p.isOnline()) return;
-            sentPack.remove(p.getUniqueId());
-            sendPack(p);
-            p.sendMessage(TextUtil.color("&a✔ Pack de radio enviado."));
+            Station s = stationOf(p);
+            String aroundId = s.song() != null ? s.song().id() : null;
+            loadedPacks.remove(p.getUniqueId());
+            loadStationPack(p, s.name, null, aroundId, () -> {
+                p.sendMessage(TextUtil.color("&a✔ Pack de audio actualizado."));
+                if (isInPersonalMode(p.getUniqueId())) {
+                    returnToLive(p);
+                }
+            });
         });
     }
 
+    private void onSongHeardOnPack(Player p, LoadedPack lp) {
+        if (moreMusicPromptSongs <= 0 || lp == null) return;
+        int totalSongs = getAllSongs().size();
+        int remaining = totalSongs - lp.songIds().size();
+        if (remaining <= 0) return;
+        UUID id = p.getUniqueId();
+        int count = songsHeardOnPack.getOrDefault(id, 0) + 1;
+        if (count >= moreMusicPromptSongs) {
+            songsHeardOnPack.put(id, 0);
+            TextComponent msg = new TextComponent(TextUtil.color("&6♫ &e¿Aburrido de estas canciones? &7Hay &f+" + remaining + " &7temas más. "));
+            TextComponent loadBtn = new TextComponent(TextUtil.color("&a&l[▶ Cargar más música] "));
+            loadBtn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio nextpack"));
+            loadBtn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                    new ComponentBuilder(TextUtil.color("&7Carga otro bloque de canciones (≤ 45 MB)")).create()));
+            TextComponent menuBtn = new TextComponent(TextUtil.color("&b&l[♫ Menú]"));
+            menuBtn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio"));
+            menuBtn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                    new ComponentBuilder(TextUtil.color("&7Abre el menú de emisoras y playlists")).create()));
+            msg.addExtra(loadBtn);
+            msg.addExtra(menuBtn);
+            p.spigot().sendMessage(msg);
+        } else {
+            songsHeardOnPack.put(id, count);
+        }
+    }
+
+    private void offerLoadMissingSong(Player p, StationMeta meta, Song song) {
+        TextComponent text = new TextComponent(TextUtil.color(meta.color() + "♫ [" + meta.frequency() + "] &7Sonando &f"
+                + TextUtil.truncate(song.title(), 26) + " &7(en otro bloque). "));
+        TextComponent btn = new TextComponent(TextUtil.color("&a&l[Click para cargar nuevas canciones]"));
+        btn.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio update"));
+        btn.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                new ComponentBuilder(TextUtil.color("&7Carga el bloque de audio que incluye esta canción")).create()));
+        text.addExtra(btn);
+        p.spigot().sendMessage(text);
+    }
+
     private void offerUpdate(Player p) {
-        if (packHash.equals(sentPack.get(p.getUniqueId()))) return;
+        LoadedPack lp = loadedPacks.get(p.getUniqueId());
+        if (lp != null && packHash.equals(lp.hash())) return;
         TextComponent text = new TextComponent(TextUtil.color("&e♫ Nuevas canciones en la radio. &a&l[Click para actualizar]"));
         text.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/radio update"));
         text.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
@@ -719,15 +1126,17 @@ public final class RadioManager implements Listener {
             String station = body.trim();
             if (!p.isOnline() || !station.matches(STATION_PATTERN)) return;
             listening.put(p.getUniqueId(), station);
-            stations.computeIfAbsent(station, Station::new);
+            Station st = stations.computeIfAbsent(station, Station::new);
             refresh(() -> {
                 if (!p.isOnline()) return;
-                sendPack(p);
-                if (greet) {
-                    StationMeta meta = getStationMeta(station);
-                    p.sendMessage(TextUtil.color("&7Radio sintonizada en " + meta.color() + meta.frequency()
-                            + " &8│ &e/radio &7para abrir el menú."));
-                }
+                String aroundId = st.song() != null ? st.song().id() : null;
+                loadStationPack(p, station, null, aroundId, () -> {
+                    if (greet && p.isOnline()) {
+                        StationMeta meta = getStationMeta(station);
+                        p.sendMessage(TextUtil.color("&7Radio sintonizada en " + meta.color() + meta.frequency()
+                                + " &8│ &e/radio &7para abrir el menú."));
+                    }
+                });
             });
         }, error -> plugin.getLogger().warning("Could not look up " + p.getName() + "'s station: " + error));
     }
@@ -739,14 +1148,37 @@ public final class RadioManager implements Listener {
         restore(event.getPlayer(), true);
     }
 
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onSpotifyChat(AsyncPlayerChatEvent event) {
+        Player player = event.getPlayer();
+        SpotifyPrompt prompt = spotifyPrompts.remove(player.getUniqueId());
+        if (prompt == null) return;
+        if (System.currentTimeMillis() > prompt.expiresAt()) return;
+
+        event.setCancelled(true);
+        String msg = event.getMessage().trim();
+        plugin.getServer().getScheduler().runTask(plugin, () -> {
+            if (!player.isOnline()) return;
+            if (msg.equalsIgnoreCase("cancelar") || msg.equalsIgnoreCase("cancel")) {
+                player.sendMessage(TextUtil.color("&7Importación de Spotify cancelada."));
+                return;
+            }
+            openSpotifyImporter(player, msg, prompt.targetStation());
+        });
+    }
+
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
-        sentPack.remove(id);
+        loadedPacks.remove(id);
+        songsHeardOnPack.remove(id);
+        promptedMissingSong.remove(id);
+        packRequestsInFlight.remove(id);
         listening.remove(id);
         personalPlayers.remove(id);
         audioBusyUntil.remove(id);
         lastAudioSource.remove(id);
+        spotifyPrompts.remove(id);
         voteSkips.values().forEach(set -> set.remove(id));
     }
 }

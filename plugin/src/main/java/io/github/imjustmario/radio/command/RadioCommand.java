@@ -196,11 +196,18 @@ public final class RadioCommand extends BaseCommand {
         manager.sendInfo(sender);
     }
 
-    @Subcommand("update")
+    @Subcommand("update|loadpack")
     @CommandPermission("radio.use")
-    @Description("Recarga el resource pack de la radio.")
+    @Description("Carga el bloque de audio actual de tu emisora.")
     public void onUpdate(Player player) {
         manager.forceUpdatePack(player);
+    }
+
+    @Subcommand("nextpack|more|mas|disco")
+    @CommandPermission("radio.use")
+    @Description("Carga otro bloque o pack de canciones nuevas (≤ 45 MB).")
+    public void onNextPack(Player player) {
+        manager.loadNextPack(player);
     }
 
     @Subcommand("voteskip|vs|skip")
@@ -407,6 +414,26 @@ public final class RadioCommand extends BaseCommand {
     public void onDownload(CommandSender sender, String input) {
         Station s = manager.stationOf(sender);
         manager.download(sender, s.name, input);
+    }
+
+    @Subcommand("spotify|sp|import")
+    @CommandPermission("radio.admin")
+    @CommandCompletion("@nothing @stations")
+    @Syntax("[url] [emisora]")
+    @Description("Importa canciones desde una playlist, álbum o canción de Spotify.")
+    public void onSpotify(Player player, @Optional String url, @Optional String targetStation) {
+        String station = (targetStation != null && !targetStation.isBlank())
+                ? targetStation.toLowerCase(Locale.ROOT)
+                : manager.stationOf(player).name;
+        if (!station.matches(RadioManager.STATION_PATTERN)) {
+            player.sendMessage(TextUtil.color("&cLos nombres de emisora usan 1-16 caracteres: a-z 0-9 _ -"));
+            return;
+        }
+        if (url == null || url.isBlank()) {
+            manager.promptSpotifyImport(player, station);
+            return;
+        }
+        manager.openSpotifyImporter(player, url, station);
     }
 
     @Subcommand("remove|eliminar")

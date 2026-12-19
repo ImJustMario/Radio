@@ -7,6 +7,8 @@ public-url: ""
 
 # Fraction of station listeners required to vote-skip the current song (0.0 - 1.0).
 voteskip-ratio: 0.5
+# Number of songs heard on the same pack before prompting the player to load more music (0 = disabled).
+more-music-prompt-songs: 3
 
 # Optional FM metadata overrides per station.
 # Any station not listed here receives automatic frequency, color and disc defaults.

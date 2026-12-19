@@ -21,8 +21,9 @@ import java.util.zip.ZipOutputStream;
 /** Songs on disk: downloads them with yt-dlp, cuts them with ffmpeg and puts them all in one resource pack. */
 final class Songs {
 
-    /** 1.8 clients refuse a server pack bigger than this. */
+    /** 1.8 clients refuse a server pack bigger than 50 MB; keep generated packs safely under 45 MB. */
     static final long MAX_PACK_BYTES = 50L * 1024 * 1024;
+    static final long PACK_BUDGET_BYTES = 45L * 1024 * 1024;
     static final String STATION_PATTERN = "[a-z0-9_-]{1,16}";
 
     private final File dir;
@@ -40,8 +41,21 @@ final class Songs {
         dir.mkdirs();
     }
 
+    File dir() {
+        return dir;
+    }
+
     File packFile() {
         return new File(dir, "radio.zip");
+    }
+
+    /** Approximate zip size of a single song: sum of its .ogg chunk files plus zip/sounds.json overhead. */
+    long songBytes(Song song) {
+        long sum = 0L;
+        for (File ogg : chunks(new File(dir, song.id()))) {
+            sum += ogg.length();
+        }
+        return sum + (song.chunks() * 4096L);
     }
 
     List<Song> loadAll() throws IOException {
@@ -62,8 +76,16 @@ final class Songs {
 
     /** Writes radio.zip with every song and returns its SHA-1 in hex. The same songs always give the same hash. */
     String buildPack(List<Song> songs) throws Exception {
+        return buildPackTo(songs, packFile());
+    }
+
+    /** Writes a resource pack containing {@code songs} to {@code target} and returns its SHA-1 hex hash. */
+    String buildPackTo(List<Song> songs, File target) throws Exception {
+        List<Song> sorted = new ArrayList<>(songs);
+        sorted.sort(Comparator.comparingInt(s -> Integer.parseInt(s.id().substring(1))));
+
         StringBuilder sounds = new StringBuilder("{");
-        for (Song song : songs) {
+        for (Song song : sorted) {
             for (int i = 0; i < song.chunks(); i++) {
                 if (sounds.length() > 1) sounds.append(',');
                 sounds.append("\"%s.%d\":{\"category\":\"record\",\"sounds\":[{\"name\":\"%s/%03d\",\"stream\":true}]}"
@@ -73,14 +95,16 @@ final class Songs {
         sounds.append('}');
 
         MessageDigest sha = MessageDigest.getInstance("SHA-1");
-        File tmp = new File(dir, "radio.zip.tmp");
+        File parent = target.getParentFile();
+        if (parent != null) parent.mkdirs();
+        File tmp = new File(parent != null ? parent : dir, target.getName() + ".tmp");
         try (ZipOutputStream zip = new ZipOutputStream(new DigestOutputStream(Files.newOutputStream(tmp.toPath()), sha))) {
             zip.setLevel(Deflater.NO_COMPRESSION); // ogg does not compress, so don't spend time trying
             // pack_format 1 is 1.8; the range fields let newer clients (e.g. through ViaVersion) load it too.
             put(zip, "pack.mcmeta", "{\"pack\":{\"description\":\"Radio\",\"pack_format\":1,"
                     + "\"supported_formats\":[1,999],\"min_format\":1,\"max_format\":999}}");
             put(zip, "assets/radio/sounds.json", sounds.toString());
-            for (Song song : songs) {
+            for (Song song : sorted) {
                 for (File ogg : chunks(new File(dir, song.id()))) {
                     zip.putNextEntry(entry("assets/radio/sounds/" + song.id() + "/" + ogg.getName()));
                     Files.copy(ogg.toPath(), zip);
@@ -88,12 +112,17 @@ final class Songs {
                 }
             }
         }
-        Files.move(tmp.toPath(), packFile().toPath(), StandardCopyOption.REPLACE_EXISTING);
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
         return HexFormat.of().formatHex(sha.digest());
     }
 
     /** Blocks for as long as the download takes: call it off the main thread. */
     Song download(String input, String station) throws Exception {
+        return download(input, station, null);
+    }
+
+    /** Downloads a song with an optional display title override (used for Spotify imports). */
+    Song download(String input, String station, String titleOverride) throws Exception {
         if (!station.matches(STATION_PATTERN)) throw new IOException("bad station name: " + station);
         File folder = newFolder();
         try {
@@ -105,6 +134,9 @@ final class Songs {
                     "-o", new File(folder, "src.%(ext)s").getPath(), "--", target), 600);
             if (out.size() < 2) throw new IOException("nothing found, or it is live or over 15 minutes: " + input);
             String title = out.get(out.size() - 2);
+            if (titleOverride != null && !titleOverride.isBlank()) {
+                title = titleOverride.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim();
+            }
             File src = new File(out.getLast());
 
             cut(src, folder);

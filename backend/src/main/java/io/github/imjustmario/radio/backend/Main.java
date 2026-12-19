@@ -43,17 +43,19 @@ import java.util.concurrent.TimeUnit;
  */
 public final class Main {
 
-    private record State(List<Song> songs, String hash, long packBytes) {
+    private record State(List<Song> songs, String hash, long packBytes, long totalLibraryBytes) {
     }
 
     private static volatile State state;
     private static Radio radio;
+    private static PackCache packCache;
 
     public static void main(String[] args) throws Exception {
         Properties cfg = loadConfig(Path.of("backend.properties"));
         int chunkSeconds = Math.max(1, Integer.parseInt(cfg.getProperty("chunk-seconds")));
         Songs store = new Songs(new File("songs"), cfg.getProperty("yt-dlp"), cfg.getProperty("ffmpeg"), chunkSeconds,
                 cfg.getProperty("quality"));
+        packCache = new PackCache(store);
         radio = new Radio(chunkSeconds);
         refresh(store);
         Executors.newSingleThreadScheduledExecutor().scheduleAtFixedRate(radio::tick, 100, 100, TimeUnit.MILLISECONDS);
@@ -100,10 +102,78 @@ public final class Main {
             }
         });
 
+        http.createContext("/pack/", ex -> {
+            String method = ex.getRequestMethod();
+            if (!method.equals("GET") && !method.equals("HEAD")) {
+                reply(ex, 405, "use GET or HEAD");
+                return;
+            }
+            String path = ex.getRequestURI().getPath();
+            String fileName = path.startsWith("/pack/") ? path.substring("/pack/".length()) : "";
+            String hash = fileName.endsWith(".zip") ? fileName.substring(0, fileName.length() - 4) : fileName;
+            File pack = packCache.resolvePackFile(hash);
+            if (pack == null || !pack.isFile()) {
+                reply(ex, 404, "pack not found");
+                return;
+            }
+            long length = pack.length();
+            ex.getResponseHeaders().set("Content-Type", "application/zip");
+            ex.getResponseHeaders().set("Cache-Control", "public, max-age=31536000, immutable");
+            if (method.equals("HEAD")) {
+                ex.getResponseHeaders().set("Content-Length", String.valueOf(length));
+                ex.sendResponseHeaders(200, -1);
+                ex.close();
+                return;
+            }
+            ex.sendResponseHeaders(200, length);
+            try (var body = ex.getResponseBody()) {
+                Files.copy(pack.toPath(), body);
+            }
+        });
+
+        http.createContext("/pack", authed(auth, ex -> {
+            if (!ex.getRequestMethod().equals("POST")) {
+                reply(ex, 405, "use POST");
+                return;
+            }
+            String mode = query(ex, "mode");
+            State s = state;
+            try {
+                PackCache.BuiltPack built;
+                if ("custom".equalsIgnoreCase(mode)) {
+                    String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8).trim();
+                    List<String> ids = raw.isEmpty() ? List.of() : java.util.Arrays.stream(raw.split(","))
+                            .map(String::trim)
+                            .filter(id -> !id.isEmpty())
+                            .toList();
+                    built = packCache.packForCustom(s.songs(), ids, Songs.PACK_BUDGET_BYTES);
+                } else {
+                    String station = query(ex, "station");
+                    if (station.isEmpty()) station = "main";
+                    String volRaw = query(ex, "volume");
+                    Integer volume = null;
+                    if (!volRaw.isEmpty()) {
+                        try {
+                            volume = Integer.parseInt(volRaw);
+                        } catch (NumberFormatException ignored) {
+                            // keep null
+                        }
+                    }
+                    String around = query(ex, "around");
+                    built = packCache.packForStation(s.songs(), station, volume, around, Songs.PACK_BUDGET_BYTES);
+                }
+                String idsCsv = built.songIds().isEmpty() ? "-" : String.join(",", built.songIds());
+                reply(ex, 200, built.hash() + "\t" + built.bytes() + "\t" + built.volumeIndex() + "\t"
+                        + built.totalVolumes() + "\n" + idsCsv + "\n");
+            } catch (Exception e) {
+                reply(ex, 500, String.valueOf(e.getMessage()));
+            }
+        }));
+
         http.createContext("/songs", authed(auth, ex -> {
             State s = state;
-            StringBuilder out = new StringBuilder(s.hash() + "\t" + chunkSeconds + "\t" + s.packBytes() + "\n");
-            for (Song song : s.songs()) out.append(line(song)).append('\n');
+            StringBuilder out = new StringBuilder(s.hash() + "\t" + chunkSeconds + "\t" + s.totalLibraryBytes() + "\n");
+            for (Song song : s.songs()) out.append(line(store, song)).append('\n');
             reply(ex, 200, out.toString());
         }));
 
@@ -122,12 +192,56 @@ public final class Main {
                 reply(ex, 400, "station names are 1-16 of a-z 0-9 _ -");
                 return;
             }
+            boolean rebuild = !"false".equalsIgnoreCase(query(ex, "rebuild"));
+            String titleOverride = query(ex, "title");
             try {
-                reply(ex, 200, line(downloads.submit(() -> download(store, input, station)).get()));
+                reply(ex, 200, line(downloads.submit(() -> download(store, input, station, rebuild, titleOverride)).get()));
             } catch (ExecutionException e) {
                 reply(ex, 500, String.valueOf(e.getCause().getMessage()));
             } catch (InterruptedException e) {
                 reply(ex, 500, "interrupted");
+            }
+        }));
+
+        http.createContext("/rebuild", authed(auth, ex -> {
+            if (!ex.getRequestMethod().equals("POST")) {
+                reply(ex, 405, "use POST");
+                return;
+            }
+            try {
+                downloads.submit(() -> {
+                    refresh(store);
+                    return null;
+                }).get();
+                State s = state;
+                reply(ex, 200, s.hash() + "\t" + s.packBytes());
+            } catch (ExecutionException e) {
+                reply(ex, 500, String.valueOf(e.getCause().getMessage()));
+            } catch (InterruptedException e) {
+                reply(ex, 500, "interrupted");
+            }
+        }));
+
+        http.createContext("/spotify", authed(auth, ex -> {
+            String url = query(ex, "url");
+            if (url.isEmpty() || url.length() > 500) {
+                reply(ex, 400, "send ?url=https://open.spotify.com/...");
+                return;
+            }
+            try {
+                Spotify.Collection col = Spotify.fetch(url);
+                StringBuilder out = new StringBuilder(col.name()).append('\t').append(col.type()).append('\n');
+                for (Spotify.Track t : col.tracks()) {
+                    out.append(t.id()).append('\t')
+                            .append(t.durationMs()).append('\t')
+                            .append(t.artist()).append('\t')
+                            .append(t.title()).append('\n');
+                }
+                reply(ex, 200, out.toString());
+            } catch (IllegalArgumentException e) {
+                reply(ex, 400, e.getMessage());
+            } catch (Exception e) {
+                reply(ex, 500, String.valueOf(e.getMessage()));
             }
         }));
 
@@ -245,25 +359,39 @@ public final class Main {
     }
 
     private static Song download(Songs store, String input, String station) throws Exception {
-        Song song = store.download(input, station);
-        refresh(store);
-        System.out.println("Added " + song.id() + " " + song.title());
+        return download(store, input, station, true, null);
+    }
+
+    private static Song download(Songs store, String input, String station, boolean rebuild, String titleOverride) throws Exception {
+        Song song = store.download(input, station, titleOverride);
+        if (rebuild) refresh(store);
+        System.out.println("Added " + song.id() + " " + song.title() + (rebuild ? "" : " (deferred rebuild)"));
         return song;
     }
 
     private static void refresh(Songs store) throws Exception {
         List<Song> songs = store.loadAll();
-        String hash = store.buildPack(songs);
-        long packBytes = store.packFile().length();
-        state = new State(songs, hash, packBytes);
-        radio.setSongs(songs, hash);
-        if (packBytes > Songs.MAX_PACK_BYTES) {
-            System.out.println("WARNING: radio.zip is over 50 MB; 1.8 clients will refuse it. Delete some songs/ folders.");
+        long totalBytes = packCache.totalLibraryBytes(songs);
+        PackCache.BuiltPack defaultPack = packCache.packForStation(songs, "main", 0, null, Songs.PACK_BUDGET_BYTES);
+        packCache.setProtectedHash(defaultPack.hash());
+        File cachedFile = packCache.resolvePackFile(defaultPack.hash());
+        if (cachedFile != null && cachedFile.isFile()) {
+            Files.copy(cachedFile.toPath(), store.packFile().toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        state = new State(songs, defaultPack.hash(), defaultPack.bytes(), totalBytes);
+        radio.setSongs(songs, defaultPack.hash());
+        if (totalBytes > Songs.PACK_BUDGET_BYTES) {
+            System.out.printf("Library is %.1f MB; dynamic packs (<= 45 MB each) enabled.%n",
+                    totalBytes / (1024.0 * 1024.0));
         }
     }
 
     private static String line(Song song) {
         return song.id() + "\t" + song.chunks() + "\t" + song.station() + "\t" + song.title().replace('\t', ' ');
+    }
+
+    private static String line(Songs store, Song song) {
+        return line(song) + "\t" + store.songBytes(song);
     }
 
     /** A query parameter, decoded, or "" when missing. */
