@@ -48,9 +48,12 @@ public final class ControlsGui extends RadioGui {
         if (song != null) {
             int elapsed = pp.elapsedSeconds(now, manager.getChunkNanos());
             int total = song.durationSeconds(chunkSec);
+            boolean waiting = pp.isWaiting(now, manager.getChunkNanos());
             infoLore.add("&7Canción: &f" + TextUtil.truncate(song.title(), 32));
             infoLore.add("&7Pista: &f" + (pp.currentIndex + 1) + "/" + pp.tracks.size());
-            infoLore.add("&7Estado: " + (pp.playing ? "&a▶ Reproduciendo" : "&c❚❚ Pausado"));
+            infoLore.add("&7Estado: " + (waiting
+                    ? "&e⏳ Iniciando en " + pp.secondsUntilPlay(now, manager.getChunkNanos()) + "s..."
+                    : (pp.playing ? "&a▶ Reproduciendo" : "&c❚❚ Pausado")));
             infoLore.add(TextUtil.progressBar(elapsed, total, 14, "&b"));
         }
         setItem(4, ItemBuilder.of(Material.JUKEBOX)
@@ -61,7 +64,7 @@ public final class ControlsGui extends RadioGui {
 
         setItem(19, ItemBuilder.of(Material.SKULL_ITEM).name("&e&l⏮ Anterior").build(), e -> {
             playClick();
-            pp.skip(System.nanoTime(), -1);
+            manager.personalSkip(viewer, -1);
             refresh();
         });
 
@@ -70,8 +73,8 @@ public final class ControlsGui extends RadioGui {
                 .glow(true)
                 .build(), e -> {
             playClick();
-            if (pp.playing) pp.pause(System.nanoTime(), manager.getChunkNanos());
-            else pp.play(System.nanoTime(), manager.getChunkNanos());
+            if (pp.playing) manager.personalPause(viewer);
+            else manager.personalPlay(viewer);
             refresh();
         });
 
@@ -79,7 +82,7 @@ public final class ControlsGui extends RadioGui {
                 .name("&c&l⏹ Detener")
                 .build(), e -> {
             playClick();
-            pp.stop();
+            manager.personalStop(viewer);
             refresh();
         });
 
@@ -87,7 +90,7 @@ public final class ControlsGui extends RadioGui {
                 .name("&e&l⏭ Siguiente")
                 .build(), e -> {
             playClick();
-            pp.skip(System.nanoTime(), 1);
+            manager.personalSkip(viewer, 1);
             refresh();
         });
 
@@ -133,7 +136,9 @@ public final class ControlsGui extends RadioGui {
             int elapsed = s.elapsedSeconds(now, manager.getChunkNanos());
             int total = song.durationSeconds(chunkSec);
             infoLore.add("&7Sonando: &f" + TextUtil.truncate(song.title(), 32));
-            infoLore.add("&7Estado: " + (s.playing ? "&a▶ EN VIVO" : "&c❚❚ Pausada"));
+            infoLore.add("&7Estado: " + (s.isWaiting(now)
+                    ? "&e⏳ Cambiando en " + s.secondsUntilStart(now) + "s..."
+                    : (s.playing ? "&a▶ EN VIVO" : "&c❚❚ Pausada")));
             infoLore.add(TextUtil.progressBar(elapsed, total, 14, "&a"));
         }
         setItem(4, ItemBuilder.of(Material.JUKEBOX)

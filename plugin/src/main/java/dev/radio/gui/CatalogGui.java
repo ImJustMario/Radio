@@ -1,6 +1,7 @@
 package dev.radio.gui;
 
 import dev.radio.manager.RadioManager;
+import dev.radio.model.PersonalPlayer;
 import dev.radio.model.Playlist;
 import dev.radio.model.Song;
 import dev.radio.model.Station;
@@ -40,6 +41,10 @@ public final class CatalogGui extends RadioGui {
         int maxPage = Math.max(0, (songs.size() - 1) / pageSize);
         if (page > maxPage) page = maxPage;
         int chunkSec = manager.getChunkSeconds();
+        long chunkNanos = manager.getChunkNanos();
+        long now = System.nanoTime();
+        PersonalPlayer pp = manager.getPersonalPlayer(viewer.getUniqueId());
+        String personalSongId = pp != null && pp.currentSong() != null ? pp.currentSong().id() : null;
         Playlist target = targetPlaylist == null ? null : manager.playlists().getPlaylist(viewer.getUniqueId(), targetPlaylist);
         boolean canQueue = viewer.hasPermission("radio.queue");
 
@@ -68,6 +73,7 @@ public final class CatalogGui extends RadioGui {
                 StationMeta stMeta = manager.getStationMeta(song.station());
                 boolean fav = manager.playlists().isFavorite(viewer.getUniqueId(), song.id());
                 boolean inTarget = target != null && target.contains(song.id());
+                boolean personalPlaying = target == null && song.id().equals(personalSongId);
 
                 List<String> lore = new ArrayList<>();
                 lore.add("&7Emisora: " + stMeta.color() + stMeta.frequency() + " &8(" + stMeta.displayName() + ")");
@@ -77,6 +83,11 @@ public final class CatalogGui extends RadioGui {
                     lore.add("");
                     lore.add(inTarget ? "&c▸ Click para quitar" : "&a▸ Click para añadir");
                 } else {
+                    if (personalPlaying) {
+                        lore.add(pp.isWaiting(now, chunkNanos)
+                                ? "&e⏳ INICIANDO EN TU REPRODUCTOR..."
+                                : "&b▶ SONANDO EN TU REPRODUCTOR");
+                    }
                     if (fav) lore.add("&c♥ En tus Favoritas");
                     lore.add("");
                     lore.add("&b▸ Click izq. &7Escuchar (Modo Personal)");
@@ -87,10 +98,11 @@ public final class CatalogGui extends RadioGui {
                 }
 
                 setItem(INNER_SLOTS[i - start], ItemBuilder.of(ItemBuilder.discForIndex(i))
-                        .name((inTarget ? "&a✔ " : stMeta.color() + "♪ ") + "&f" + TextUtil.truncate(song.title(), 26)
+                        .name((inTarget ? "&a✔ " : (personalPlaying ? "&b▶ " : stMeta.color() + "♪ "))
+                                + "&f" + TextUtil.truncate(song.title(), 26)
                                 + (target == null && fav ? " &c♥" : ""))
                         .lore(lore)
-                        .glow(inTarget)
+                        .glow(inTarget || personalPlaying)
                         .build(), e -> {
                     if (target != null) {
                         if (inTarget) {

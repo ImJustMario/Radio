@@ -2,6 +2,7 @@ package dev.radio.gui;
 
 import dev.radio.manager.PlaylistManager;
 import dev.radio.manager.RadioManager;
+import dev.radio.model.PersonalPlayer;
 import dev.radio.model.Playlist;
 import dev.radio.model.Song;
 import dev.radio.model.StationMeta;
@@ -108,20 +109,33 @@ public final class PlaylistDetailGui extends RadioGui {
         } else {
             int start = page * pageSize;
             int end = Math.min(tracks.size(), start + pageSize);
+            long chunkNanos = manager.getChunkNanos();
+            long now = System.nanoTime();
+            PersonalPlayer pp = manager.getPersonalPlayer(viewer.getUniqueId());
+            String personalSongId = pp != null && pp.currentSong() != null ? pp.currentSong().id() : null;
             for (int i = start; i < end; i++) {
                 Song song = tracks.get(i);
                 int trackIdx = i;
                 StationMeta stMeta = manager.getStationMeta(song.station());
+                boolean personalPlaying = song.id().equals(personalSongId);
+
+                List<String> lore = new ArrayList<>();
+                lore.add("&7Emisora: " + stMeta.color() + stMeta.frequency());
+                lore.add("&7Duración: &f" + Song.formatTime(song.durationSeconds(chunkSec)));
+                if (personalPlaying) {
+                    lore.add(pp.isWaiting(now, chunkNanos)
+                            ? "&e⏳ INICIANDO EN TU REPRODUCTOR..."
+                            : "&b▶ SONANDO EN TU REPRODUCTOR");
+                }
+                lore.add("");
+                lore.add("&b▸ Click izq. &7Escuchar desde aquí");
+                lore.add("&c▸ Click der. &7Quitar de la playlist");
 
                 setItem(INNER_SLOTS[i - start], ItemBuilder.of(ItemBuilder.discForIndex(i))
-                        .name("&d#" + (i + 1) + " &f" + TextUtil.truncate(song.title(), 26))
-                        .lore(
-                                "&7Emisora: " + stMeta.color() + stMeta.frequency(),
-                                "&7Duración: &f" + Song.formatTime(song.durationSeconds(chunkSec)),
-                                "",
-                                "&b▸ Click izq. &7Escuchar desde aquí",
-                                "&c▸ Click der. &7Quitar de la playlist"
-                        ).build(), e -> {
+                        .name((personalPlaying ? "&b▶ " : "&d") + "#" + (i + 1) + " &f" + TextUtil.truncate(song.title(), 26))
+                        .lore(lore)
+                        .glow(personalPlaying)
+                        .build(), e -> {
                     if (e.isRightClick()) {
                         playClick();
                         manager.playlists().removeSong(viewer.getUniqueId(), pl.name(), song.id());
@@ -129,6 +143,7 @@ public final class PlaylistDetailGui extends RadioGui {
                     } else {
                         playSuccess();
                         manager.startPersonal(viewer, pl.name(), tracks, trackIdx);
+                        refresh();
                     }
                 });
             }

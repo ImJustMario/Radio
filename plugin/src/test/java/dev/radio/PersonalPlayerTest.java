@@ -82,4 +82,48 @@ class PersonalPlayerTest {
         assertTrue(bar.contains("0:30"));
         assertTrue(bar.contains("1:00"));
     }
+
+    @Test
+    void delayedStartWaitsUntilChunkFinishes() {
+        long startAt = 5_000_000_000L; // 5s in the future
+        long chunkNanos = 5_000_000_000L;
+        PersonalPlayer pp = new PersonalPlayer("Delayed", List.of(A, B), 0, startAt);
+
+        assertTrue(pp.isWaiting(1_000_000_000L, chunkNanos));
+        assertEquals(4, pp.secondsUntilPlay(1_000_000_000L, chunkNanos));
+        assertEquals(0, pp.elapsedSeconds(1_000_000_000L, chunkNanos));
+        assertEquals(-1, pp.due(4_999_999_999L, chunkNanos));
+
+        assertFalse(pp.isWaiting(startAt, chunkNanos));
+        assertEquals(0, pp.secondsUntilPlay(startAt, chunkNanos));
+        assertEquals(0, pp.due(startAt, chunkNanos));
+    }
+
+    @Test
+    void quickPauseResumeRespectsReadyAt() {
+        long chunkNanos = 5_000_000_000L;
+        PersonalPlayer pp = new PersonalPlayer("Resume", List.of(A, B), 0, 0L);
+        assertEquals(0, pp.due(0L, chunkNanos));
+        pp.pause(1_000_000_000L, chunkNanos);
+        assertEquals(1, pp.nextChunk);
+
+        // Resume at t=2s, but previous chunk is busy until t=5s
+        pp.play(2_000_000_000L, chunkNanos, 5_000_000_000L);
+        assertTrue(pp.isWaiting(2_000_000_000L, chunkNanos));
+        assertEquals(-1, pp.due(4_000_000_000L, chunkNanos));
+        assertEquals(1, pp.due(5_000_000_000L, chunkNanos));
+    }
+
+    @Test
+    void skipWithReadyAtWaitsBeforePlayingNextTrack() {
+        long chunkNanos = 5_000_000_000L;
+        PersonalPlayer pp = new PersonalPlayer("Skip", List.of(A, B), 0, 0L);
+        assertEquals(0, pp.due(0L, chunkNanos));
+
+        pp.skip(1_000_000_000L, 1, 5_000_000_000L);
+        assertEquals(B, pp.currentSong());
+        assertTrue(pp.isWaiting(2_000_000_000L, chunkNanos));
+        assertEquals(-1, pp.due(4_500_000_000L, chunkNanos));
+        assertEquals(0, pp.due(5_000_000_000L, chunkNanos));
+    }
 }

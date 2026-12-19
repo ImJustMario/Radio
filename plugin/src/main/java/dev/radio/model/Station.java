@@ -56,6 +56,16 @@ public final class Station {
         return queue.indexOf(id);
     }
 
+    /** True when the backend announced a song start slightly ahead of {@code now}. */
+    public boolean isWaiting(long now) {
+        return playing && song() != null && now < songStart;
+    }
+
+    public int secondsUntilStart(long now) {
+        if (!isWaiting(now)) return 0;
+        return Math.max(0, (int) Math.ceil((songStart - now) / 1_000_000_000.0));
+    }
+
     /** Elapsed playback seconds in the current song, clamped to [0, duration]. */
     public int elapsedSeconds(long now, long chunkNanos) {
         Song song = song();

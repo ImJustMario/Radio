@@ -61,6 +61,10 @@ public final class RadioManager implements Listener {
     private final Map<UUID, String> sentPack = new HashMap<>();
     /** Vote-skip voters per station, cleared whenever the station's song changes. */
     private final Map<String, Set<UUID>> voteSkips = new HashMap<>();
+    /** Monotonic timestamp (System.nanoTime()) when each player's currently sounding chunk finishes. */
+    private final Map<UUID, Long> audioBusyUntil = new HashMap<>();
+    /** Audio stream identifier that last sent a chunk to each player ("station:<name>" or "personal:<streamId>"). */
+    private final Map<UUID, String> lastAudioSource = new HashMap<>();
 
     private String publicUrl;
     private double voteSkipRatio;
@@ -100,6 +104,8 @@ public final class RadioManager implements Listener {
         personalPlayers.clear();
         sentPack.clear();
         voteSkips.clear();
+        audioBusyUntil.clear();
+        lastAudioSource.clear();
     }
 
     // ---- accessors ----
@@ -342,6 +348,21 @@ public final class RadioManager implements Listener {
 
     // ---- playback tick ----
 
+    private long readyAt(UUID id, long now) {
+        return Math.max(now, audioBusyUntil.getOrDefault(id, 0L));
+    }
+
+    private boolean canPlayChunk(UUID id, String source, long now) {
+        if (source.equals(lastAudioSource.get(id))) return true;
+        return now >= audioBusyUntil.getOrDefault(id, 0L);
+    }
+
+    private void playAudioChunk(Player p, String source, String soundKey, long now) {
+        p.playSound(p.getLocation(), soundKey, VOLUME, 1f);
+        audioBusyUntil.put(p.getUniqueId(), now + chunkNanos);
+        lastAudioSource.put(p.getUniqueId(), source);
+    }
+
     private void tick() {
         long now = System.nanoTime();
         for (Station s : stations.values()) {
@@ -349,15 +370,14 @@ public final class RadioManager implements Listener {
             if (chunk < 0) continue;
             Song song = s.song();
             if (song == null) continue;
-            List<Player> players = liveListenersOf(s.name);
-            if (chunk == 0) {
-                StationMeta meta = getStationMeta(s.name);
-                for (Player p : players) {
-                    sendNowPlaying(p, meta, song);
-                }
-            }
+            String source = "station:" + s.name;
             String key = song.key(chunk);
-            for (Player p : players) p.playSound(p.getLocation(), key, VOLUME, 1f);
+            StationMeta meta = chunk == 0 ? getStationMeta(s.name) : null;
+            for (Player p : liveListenersOf(s.name)) {
+                if (!canPlayChunk(p.getUniqueId(), source, now)) continue;
+                if (chunk == 0) sendNowPlaying(p, meta, song);
+                playAudioChunk(p, source, key, now);
+            }
         }
 
         for (Map.Entry<UUID, PersonalPlayer> entry : new ArrayList<>(personalPlayers.entrySet())) {
@@ -371,10 +391,12 @@ public final class RadioManager implements Listener {
             if (chunk < 0) continue;
             Song song = pp.currentSong();
             if (song == null) continue;
+            String source = "personal:" + pp.streamId;
+            if (!canPlayChunk(p.getUniqueId(), source, now)) continue;
             if (chunk == 0) {
                 p.sendMessage(TextUtil.color("&b♪ &3" + pp.label + " &8» &f" + song.title()));
             }
-            p.playSound(p.getLocation(), song.key(chunk), VOLUME, 1f);
+            playAudioChunk(p, source, song.key(chunk), now);
         }
     }
 
@@ -417,12 +439,17 @@ public final class RadioManager implements Listener {
     }
 
     public void tuneIn(Player p, String station) {
-        personalPlayers.remove(p.getUniqueId());
+        String previousStation = listening.get(p.getUniqueId());
+        boolean wasPersonal = personalPlayers.remove(p.getUniqueId()) != null;
         listening.put(p.getUniqueId(), station);
         stations.computeIfAbsent(station, Station::new);
         backend.saveListener(p.getUniqueId(), station, error ->
                 plugin.getLogger().warning("Could not save " + p.getName() + "'s station: " + error));
         sendPack(p);
+        boolean switched = wasPersonal || (previousStation != null && !previousStation.equals(station));
+        if (switched && audioBusyUntil.getOrDefault(p.getUniqueId(), 0L) > System.nanoTime()) {
+            p.sendMessage(TextUtil.color("&8(el audio cambiará al terminar el fragmento actual)"));
+        }
     }
 
     public void startPersonal(Player p, String label, List<Song> tracks, int startIndex) {
@@ -431,36 +458,83 @@ public final class RadioManager implements Listener {
             return;
         }
         sendPack(p);
-        PersonalPlayer pp = new PersonalPlayer(label, tracks, startIndex, System.nanoTime());
+        boolean wasPersonal = personalPlayers.containsKey(p.getUniqueId());
+        long now = System.nanoTime();
+        long startAt = readyAt(p.getUniqueId(), now);
+        PersonalPlayer pp = new PersonalPlayer(label, tracks, startIndex, startAt);
         personalPlayers.put(p.getUniqueId(), pp);
         Song song = pp.currentSong();
-        p.sendMessage(TextUtil.color("&b♪ Modo Personal &8(&3" + label + "&8) &8» &f" + (song == null ? "" : song.title())));
-        p.sendMessage(TextUtil.color("&7Usa &e/radio live &7para volver a la emisora en vivo."));
+        if (startAt > now) {
+            int waitSec = Math.max(1, (int) Math.ceil((startAt - now) / 1_000_000_000.0));
+            p.sendMessage(TextUtil.color("&e⏳ Preparando &f" + (song == null ? "" : song.title())
+                    + " &8(empieza en ~" + waitSec + "s al terminar el fragmento actual)..."));
+        } else if (!wasPersonal) {
+            p.sendMessage(TextUtil.color("&7Modo Personal &8(&3" + label + "&8) — usa &e/radio live &7para volver en vivo."));
+        }
         p.playSound(p.getLocation(), Sound.NOTE_PLING, 1f, 1.4f);
     }
 
+    public void personalPlay(Player p) {
+        PersonalPlayer pp = personalPlayers.get(p.getUniqueId());
+        if (pp == null) return;
+        long now = System.nanoTime();
+        long startAt = readyAt(p.getUniqueId(), now);
+        pp.play(now, chunkNanos, startAt);
+        if (startAt > now) {
+            int waitSec = Math.max(1, (int) Math.ceil((startAt - now) / 1_000_000_000.0));
+            p.sendMessage(TextUtil.color("&e⏳ Reanudando en ~" + waitSec + "s al terminar el fragmento actual..."));
+        }
+    }
+
+    public void personalPause(Player p) {
+        PersonalPlayer pp = personalPlayers.get(p.getUniqueId());
+        if (pp == null) return;
+        pp.pause(System.nanoTime(), chunkNanos);
+    }
+
+    public void personalStop(Player p) {
+        PersonalPlayer pp = personalPlayers.get(p.getUniqueId());
+        if (pp == null) return;
+        pp.stop();
+    }
+
+    public void personalSkip(Player p, int step) {
+        PersonalPlayer pp = personalPlayers.get(p.getUniqueId());
+        if (pp == null) return;
+        long now = System.nanoTime();
+        long startAt = readyAt(p.getUniqueId(), now);
+        pp.skip(now, step, startAt);
+        Song s = pp.currentSong();
+        if (startAt > now) {
+            int waitSec = Math.max(1, (int) Math.ceil((startAt - now) / 1_000_000_000.0));
+            p.sendMessage(TextUtil.color("&e⏳ Siguiente canción en ~" + waitSec + "s al acabar el fragmento actual: &f"
+                    + (s == null ? "-" : s.title())));
+        }
+        p.playSound(p.getLocation(), Sound.NOTE_PLING, 1f, 1.3f);
+    }
+
     public void returnToLive(Player p) {
-        personalPlayers.remove(p.getUniqueId());
         String target = listening.getOrDefault(p.getUniqueId(), MAIN);
-        tuneIn(p, target);
+        boolean waiting = audioBusyUntil.getOrDefault(p.getUniqueId(), 0L) > System.nanoTime();
+        personalPlayers.remove(p.getUniqueId());
+        listening.put(p.getUniqueId(), target);
+        stations.computeIfAbsent(target, Station::new);
+        backend.saveListener(p.getUniqueId(), target, error ->
+                plugin.getLogger().warning("Could not save " + p.getName() + "'s station: " + error));
+        sendPack(p);
         Station s = stations.get(target);
         StationMeta meta = getStationMeta(target);
-        p.sendMessage(TextUtil.color("&a✔ De vuelta en vivo: " + meta.color() + meta.frequency() + " " + meta.displayName()));
+        p.sendMessage(TextUtil.color("&a✔ De vuelta en vivo: " + meta.color() + meta.frequency() + " " + meta.displayName()
+                + (waiting ? " &8(el audio cambiará al terminar el fragmento actual)" : "")));
         p.playSound(p.getLocation(), Sound.ORB_PICKUP, 1f, 1.2f);
-        if (s != null && s.song() != null) {
+        if (!waiting && s != null && s.song() != null) {
             sendNowPlaying(p, meta, s.song());
         }
     }
 
     public void voteSkip(Player p) {
         if (isInPersonalMode(p.getUniqueId())) {
-            PersonalPlayer pp = personalPlayers.get(p.getUniqueId());
-            if (pp != null) {
-                pp.skip(System.nanoTime(), 1);
-                Song s = pp.currentSong();
-                p.sendMessage(TextUtil.color("&b⏭ Saltada a: &f" + (s == null ? "-" : s.title())));
-                p.playSound(p.getLocation(), Sound.NOTE_PLING, 1f, 1.3f);
-            }
+            personalSkip(p, 1);
             return;
         }
         String stName = listening.get(p.getUniqueId());
@@ -671,6 +745,8 @@ public final class RadioManager implements Listener {
         sentPack.remove(id);
         listening.remove(id);
         personalPlayers.remove(id);
+        audioBusyUntil.remove(id);
+        lastAudioSource.remove(id);
         voteSkips.values().forEach(set -> set.remove(id));
     }
 }

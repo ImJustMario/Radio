@@ -46,8 +46,13 @@ public final class MainRadioGui extends RadioGui {
             if (song != null) {
                 int elapsed = pp.elapsedSeconds(now, manager.getChunkNanos());
                 int total = song.durationSeconds(chunkSec);
+                boolean waiting = pp.isWaiting(now, manager.getChunkNanos());
                 npLore.add("&7Canción: &f" + TextUtil.truncate(song.title(), 34));
-                npLore.add("&7Estado: " + (pp.playing ? "&a▶ Reproduciendo" : "&c❚❚ Pausado"));
+                if (waiting) {
+                    npLore.add("&7Estado: &e⏳ Iniciando en " + pp.secondsUntilPlay(now, manager.getChunkNanos()) + "s...");
+                } else {
+                    npLore.add("&7Estado: " + (pp.playing ? "&a▶ Reproduciendo" : "&c❚❚ Pausado"));
+                }
                 npLore.add("");
                 npLore.add(TextUtil.progressBar(elapsed, total, 14, "&b"));
             } else {
@@ -65,9 +70,9 @@ public final class MainRadioGui extends RadioGui {
                 if (e.isShiftClick()) {
                     manager.returnToLive(viewer);
                 } else if (pp.playing) {
-                    pp.pause(System.nanoTime(), manager.getChunkNanos());
+                    manager.personalPause(viewer);
                 } else {
-                    pp.play(System.nanoTime(), manager.getChunkNanos());
+                    manager.personalPlay(viewer);
                 }
                 refresh();
             });
@@ -82,7 +87,10 @@ public final class MainRadioGui extends RadioGui {
                 int total = song.durationSeconds(chunkSec);
                 npLore.add("");
                 npLore.add("&7Sonando: &f" + TextUtil.truncate(song.title(), 34));
-                npLore.add("&7Estado: " + (station.playing ? "&a▶ EN VIVO" : "&c❚❚ Pausada")
+                String statusText = station.isWaiting(now)
+                        ? "&e⏳ Cambiando en " + station.secondsUntilStart(now) + "s..."
+                        : (station.playing ? "&a▶ EN VIVO" : "&c❚❚ Pausada");
+                npLore.add("&7Estado: " + statusText
                         + (station.shuffle ? " &8│ &dAleatorio" : "")
                         + (station.loop ? " &8│ &bRepetir" : ""));
                 npLore.add(TextUtil.progressBar(elapsed, total, 14, "&a"));

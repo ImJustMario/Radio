@@ -1,6 +1,7 @@
 package dev.radio.gui;
 
 import dev.radio.manager.RadioManager;
+import dev.radio.model.PersonalPlayer;
 import dev.radio.model.Song;
 import dev.radio.model.Station;
 import dev.radio.model.StationMeta;
@@ -71,6 +72,10 @@ public final class StationSongsGui extends RadioGui {
         int maxPage = Math.max(0, (songs.size() - 1) / pageSize);
         if (page > maxPage) page = maxPage;
         int chunkSec = manager.getChunkSeconds();
+        long chunkNanos = manager.getChunkNanos();
+        long now = System.nanoTime();
+        PersonalPlayer pp = manager.getPersonalPlayer(viewer.getUniqueId());
+        String personalSongId = pp != null && pp.currentSong() != null ? pp.currentSong().id() : null;
         boolean isAdmin = viewer.hasPermission("radio.admin");
         boolean canQueue = viewer.hasPermission("radio.queue");
 
@@ -85,13 +90,21 @@ public final class StationSongsGui extends RadioGui {
             for (int i = start; i < end; i++) {
                 Song song = songs.get(i);
                 int trackNum = i;
-                boolean playing = song.id().equals(station.songId);
+                boolean personalPlaying = song.id().equals(personalSongId);
+                boolean livePlaying = song.id().equals(station.songId);
                 boolean fav = manager.playlists().isFavorite(viewer.getUniqueId(), song.id());
                 int qPos = station.queuePosition(song.id());
 
                 List<String> lore = new ArrayList<>();
                 lore.add("&7Duración: &f" + Song.formatTime(song.durationSeconds(chunkSec)));
-                if (playing) lore.add("&a▶ SONANDO AHORA EN VIVO");
+                if (personalPlaying) {
+                    boolean waiting = pp.isWaiting(now, chunkNanos);
+                    lore.add(waiting ? "&e⏳ INICIANDO EN TU REPRODUCTOR..." : "&b▶ SONANDO EN TU REPRODUCTOR");
+                } else if (livePlaying && pp == null) {
+                    lore.add(station.isWaiting(now) ? "&e⏳ INICIANDO EN VIVO..." : "&a▶ SONANDO AHORA EN VIVO");
+                } else if (livePlaying) {
+                    lore.add("&7(Sonando en vivo en la emisora)");
+                }
                 if (qPos >= 0) lore.add("&e⏳ #" + (qPos + 1) + " en cola seleccionada");
                 if (fav) lore.add("&c♥ En tus Favoritas");
                 lore.add("");
@@ -104,12 +117,14 @@ public final class StationSongsGui extends RadioGui {
                     lore.add("&6▸ Shift+Der. &7Reproducir en vivo ahora (DJ)");
                 }
 
-                String prefix = (playing ? "&a▶ " : meta.color()) + "&f#" + (i + 1) + " ";
+                String prefix = (personalPlaying ? "&b▶ "
+                        : (livePlaying && pp == null ? "&a▶ " : meta.color())) + "&f#" + (i + 1) + " ";
                 String suffix = fav ? " &c♥" : "";
+                boolean shouldGlow = personalPlaying || (livePlaying && pp == null) || qPos >= 0;
                 setItem(INNER_SLOTS[i - start], ItemBuilder.of(ItemBuilder.discForIndex(i))
                         .name(prefix + TextUtil.truncate(song.title(), 26) + suffix)
                         .lore(lore)
-                        .glow(playing || qPos >= 0)
+                        .glow(shouldGlow)
                         .build(), e -> {
                     if (e.isShiftClick() && e.isRightClick() && isAdmin) {
                         playSuccess();
