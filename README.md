@@ -56,8 +56,14 @@ chunk-seconds=5
 yt-dlp=yt-dlp
 ffmpeg=ffmpeg
 quality=1
+js-runtimes=auto
+cookies=
+proxies=
 token=<generated-hex-token>
 ```
+
+- `cookies`: optional path to a Netscape `cookies.txt` file passed to `yt-dlp --cookies` (helps bypass YouTube bot checks).
+- `proxies`: optional proxy URL or comma-separated list of proxy URLs (e.g. `socks5h://127.0.0.1:40000`) rotated round-robin per `yt-dlp` call.
 
 You can also place a `playlist.txt` (one URL or search query per line) in the backend working directory to auto-download songs into the `main` station on startup.
 

@@ -14,6 +14,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -32,22 +33,53 @@ final class Songs {
     private final int chunkSeconds;
     private final String quality;
     private final List<String> jsRuntimes;
+    private final String cookies;
+    private final List<String> proxies;
+    private final AtomicInteger proxyIndex = new AtomicInteger();
 
     Songs(File dir, String ytdlp, String ffmpeg, int chunkSeconds, String quality) {
-        this(dir, ytdlp, ffmpeg, chunkSeconds, quality, "auto");
+        this(dir, ytdlp, ffmpeg, chunkSeconds, quality, "auto", "", "");
     }
 
-    Songs(File dir, String ytdlp, String ffmpeg, int chunkSeconds, String quality, String jsRuntimesConfig) {
+    Songs(File dir, String ytdlp, String ffmpeg, int chunkSeconds, String quality,
+          String jsRuntimesConfig, String cookiesConfig, String proxiesConfig) {
         this.dir = dir;
         this.ytdlp = ytdlp;
         this.ffmpeg = ffmpeg;
         this.chunkSeconds = chunkSeconds;
         this.quality = quality;
         this.jsRuntimes = resolveJsRuntimes(jsRuntimesConfig);
+        this.cookies = cookiesConfig == null ? "" : cookiesConfig.trim();
+        this.proxies = parseProxies(proxiesConfig);
         if (!this.jsRuntimes.isEmpty()) {
             System.out.println("yt-dlp JS runtimes: " + String.join(", ", this.jsRuntimes));
         }
+        if (!this.cookies.isEmpty()) {
+            if (Files.isRegularFile(Path.of(this.cookies))) {
+                System.out.println("yt-dlp cookies: " + this.cookies);
+            } else {
+                System.err.println("WARNING: yt-dlp cookies file not found: " + this.cookies);
+            }
+        }
+        if (!this.proxies.isEmpty()) {
+            System.out.println("yt-dlp proxies: " + this.proxies.size() + " configured");
+        }
         dir.mkdirs();
+    }
+
+    static List<String> parseProxies(String config) {
+        if (config == null || config.isBlank()) {
+            return List.of();
+        }
+        return Arrays.stream(config.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
+    }
+
+    String nextProxy() {
+        if (proxies.isEmpty()) return null;
+        return proxies.get(Math.floorMod(proxyIndex.getAndIncrement(), proxies.size()));
     }
 
     private static List<String> resolveJsRuntimes(String config) {
@@ -85,10 +117,19 @@ final class Songs {
         }
     }
 
-    private void addJsRuntimeArgs(List<String> cmd) {
+    void addYtDlpArgs(List<String> cmd) {
         for (String rt : jsRuntimes) {
             cmd.add("--js-runtimes");
             cmd.add(rt);
+        }
+        if (!cookies.isEmpty() && Files.isRegularFile(Path.of(cookies))) {
+            cmd.add("--cookies");
+            cmd.add(cookies);
+        }
+        String proxy = nextProxy();
+        if (proxy != null) {
+            cmd.add("--proxy");
+            cmd.add(proxy);
         }
     }
 
@@ -238,7 +279,7 @@ final class Songs {
                                           String extractorArgs, String playlistItems) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(ytdlp);
-        addJsRuntimeArgs(cmd);
+        addYtDlpArgs(cmd);
         cmd.addAll(List.of(
                 "--encoding", "utf-8",
                 "-f", "bestaudio",
@@ -303,7 +344,7 @@ final class Songs {
         List<String[]> results = new ArrayList<>();
         List<String> cmd = new ArrayList<>();
         cmd.add(ytdlp);
-        addJsRuntimeArgs(cmd);
+        addYtDlpArgs(cmd);
         cmd.addAll(List.of("--encoding", "utf-8", "--flat-playlist", "--print", "%(id)s %(title)s",
                 "--", "ytsearch" + count + ":" + query));
         for (String line : run(cmd, 60)) {

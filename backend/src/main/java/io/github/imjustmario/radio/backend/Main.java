@@ -54,7 +54,8 @@ public final class Main {
         Properties cfg = loadConfig(Path.of("backend.properties"));
         int chunkSeconds = Math.max(1, Integer.parseInt(cfg.getProperty("chunk-seconds")));
         Songs store = new Songs(new File("songs"), cfg.getProperty("yt-dlp"), cfg.getProperty("ffmpeg"), chunkSeconds,
-                cfg.getProperty("quality"), cfg.getProperty("js-runtimes"));
+                cfg.getProperty("quality"), cfg.getProperty("js-runtimes"),
+                cfg.getProperty("cookies"), cfg.getProperty("proxies"));
         packCache = new PackCache(store);
         radio = new Radio(chunkSeconds);
         refresh(store);
@@ -420,6 +421,10 @@ public final class Main {
         cfg.putIfAbsent("quality", "1");
         // JS runtime(s) for yt-dlp (e.g. "auto", "node", "deno,node", or "none").
         cfg.putIfAbsent("js-runtimes", "auto");
+        // Optional Netscape cookies.txt path passed to yt-dlp as --cookies.
+        cfg.putIfAbsent("cookies", "");
+        // Optional proxy URL or comma-separated list of proxies rotated per yt-dlp call.
+        cfg.putIfAbsent("proxies", "");
         if (cfg.getProperty("token", "").isBlank()) {
             byte[] token = new byte[24];
             new SecureRandom().nextBytes(token);

@@ -86,4 +86,32 @@ class SongsTest {
         assertEquals("unable to download video data: HTTP Error 403: Forbidden", Songs.extractErrorReason(stderr));
         assertEquals("", Songs.extractErrorReason(List.of()));
     }
+
+    @Test
+    void addsCookiesAndRotatesProxies(@TempDir Path tmp) throws Exception {
+        Path cookiesFile = tmp.resolve("cookies.txt");
+        Files.writeString(cookiesFile, "# Netscape HTTP Cookie File\n");
+
+        Songs store = new Songs(tmp.resolve("songs").toFile(), "yt-dlp", "ffmpeg", 5, "1",
+                "none", cookiesFile.toString(), "socks5h://127.0.0.1:40000, http://127.0.0.1:8080 , ");
+
+        List<String> cmd1 = new java.util.ArrayList<>();
+        store.addYtDlpArgs(cmd1);
+        assertEquals(List.of("--cookies", cookiesFile.toString(), "--proxy", "socks5h://127.0.0.1:40000"), cmd1);
+
+        List<String> cmd2 = new java.util.ArrayList<>();
+        store.addYtDlpArgs(cmd2);
+        assertEquals(List.of("--cookies", cookiesFile.toString(), "--proxy", "http://127.0.0.1:8080"), cmd2);
+
+        List<String> cmd3 = new java.util.ArrayList<>();
+        store.addYtDlpArgs(cmd3);
+        assertEquals(List.of("--cookies", cookiesFile.toString(), "--proxy", "socks5h://127.0.0.1:40000"), cmd3);
+
+        // Missing cookies file is skipped cleanly
+        Songs noCookies = new Songs(tmp.resolve("songs2").toFile(), "yt-dlp", "ffmpeg", 5, "1",
+                "none", tmp.resolve("missing.txt").toString(), "");
+        List<String> cmd4 = new java.util.ArrayList<>();
+        noCookies.addYtDlpArgs(cmd4);
+        assertEquals(List.of(), cmd4);
+    }
 }
